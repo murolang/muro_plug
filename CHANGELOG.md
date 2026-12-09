@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.2.4 - 2026-12-09
+
+* Vendored the HTTP/1.1 books from muro-http `6727eec`.
+  `priv/muro/http/step.muro` and `request.muro` replace the copies
+  that matched `39383d3` and `11f9c5b`. `priv/muro/http/limits.muro`
+  is new. The HTTP/2 books were already those bytes and are unchanged
+  on disk.
+  muro-http #63 closes the step when a `100 Continue` write fails
+  after the peer has already closed. A failed write while the
+  connection is still the read still parks the interim.
+  muro-http #64 rejects a `Host` value with userinfo, a path, a raw
+  comma, or any byte outside the host grammar, and rejects an empty
+  `Host` on an HTTP/1.1 origin-form request. An empty `Host` on
+  asterisk-form, absolute-form, or HTTP/1.0 stays legal. A chunk
+  extension is checked and then ignored: a bare semicolon, a token
+  that is not tchar, or a control character is 400. BWS (SP or HTAB)
+  before the first `;` is legal. Bytes at or above 128 on the request
+  line are 400. A percent-encoded octet in the target stays, including
+  `%C0%AF`. `OPTIONS *` stays accepted. A request line with no LF in
+  the first 16384 bytes is 414 when that window contains a SP, 501
+  when every byte is tchar, and 400 otherwise. 431 stays the status
+  when the request line fit and the header block ran past the limit.
+  muro-http #84 names the header block limit and the buffered body
+  limit `headerLimit` and `bodyLimit` in `limits.muro`. Both are
+  16384, the threshold 0.2.3 baked in. The step folds those constants
+  in. A header block of that many bytes is still legal, and a declared
+  body of that many bytes stays buffered.
+
+* Re-emitted `MuroPlug.Step` and the HTTP/2 books with Hex muro
+  `0.27.8` (`{:muro, "~> 0.27.8"}` in `mix.exs`, `muro: "0.27.8"` in
+  `muro.exs`, and `mix.lock` names that release). `:muro_inline` stays.
+  muro 0.27.8 writes `@compile {:inline, ...}` on helpers and does not
+  write a module-wide `:inline`, `inline_size`, `inline_effort`, or
+  `inline_unroll`.
+
+* `:header_limit` (default `16_384`, range `1..16_384`) is the HTTP/1.1
+  header block limit. `:body_limit` (default `16_384`, range
+  `0..2^32-1`) is the HTTP/1.1 buffered body limit. One byte past the
+  header limit is closed with the book's cap status for that window.
+  One byte past the body limit is streamed when the length is within
+  `:max_body`, and 413 when it is not. The same body threshold applies
+  to an unfinished chunk tail. These are not `:max_body` (the 413 cap,
+  default `8_000_000`) and not `:http2_options` `:max_header_block`.
+  A bad value raises `ArgumentError` at startup. The step has no
+  runtime argument for either limit, so a header limit above 16384 is
+  rejected: `stepFact` has already refused the block. A lower header
+  limit, and a body limit other than 16384, are applied by the host
+  around the emitted step. The book would need `headerLimit` and
+  `bodyLimit` as runtime arguments of `stepFact` and of `capScan`,
+  `statusHe`, `chunkStatus`, `streamLen`, and `gt16384` for every emit
+  target to share that decision. `capCode` scans a fixed 16384-byte
+  window and answers 501 when the buffer is shorter, so a tighter
+  header window is padded with tchar before that call.
+
 ## 0.2.3 — 2026-12-04
 
 * Re-emitted `MuroPlug.Step` and the HTTP/2 books with muro `0.26.3`.

@@ -18,11 +18,12 @@
 -- The scan is app-agnostic. It does not name a route. Method, target,
 -- path, query, version, header values, and the body are views.
 -- HTTP/1.1 needs one Host header. A second Host is malformed on any
--- version. HTTP/1.0 may omit Host. A body declared longer than 16384
--- is not buffered here: the host streams it. Chunked bodies are a
+-- version. HTTP/1.0 may omit Host. A body declared longer than
+-- bodyLimit is not buffered here: the host streams it. Chunked bodies are a
 -- separate scan. Transfer-Encoding together with Content-Length is
 -- malformed.
 import "std:bool.muro"
+import "limits.muro"
 
 data Status : Type where
   status-ok : Status
@@ -82,10 +83,19 @@ def u64lt : run Π (x : U64) → Π (y : U64) → Bool :=
       | wtrue => true
       | wfalse => false
 
--- True when n > 16384. A header block of 16384 is still legal.
--- A declared body longer than this is streamed, not rejected.
+-- True when n is past bodyLimit. A declared body of bodyLimit bytes
+-- stays buffered. The header block uses headerLimit, not this predicate.
+-- The name stays, because hosts already call it for the body.
 def gt16384 : run Π (n : U64) → Bool :=
-  λ (n : U64) → u64lt (toU64 16384) n
+  λ (n : U64) → u64lt bodyLimit n
+
+def body-limit-at : evidence {gt16384 bodyLimit ≡ false : Bool} := refl
+
+def body-limit-past : evidence {gt16384 (addi bodyLimit (toU64 1)) ≡ true : Bool} := refl
+
+def header-limit-at : evidence {u64lt headerLimit headerLimit ≡ false : Bool} := refl
+
+def header-limit-past : evidence {u64lt headerLimit (addi headerLimit (toU64 1)) ≡ true : Bool} := refl
 
 -- floor((2^64-1)/10). A larger accumulator cannot take another digit.
 def clLim : run U64 :=
@@ -438,7 +448,7 @@ def noBit : run Π (f : U64) → Π (bit : U64) → U64 :=
 -- 2^32 is not a Content-Length. A well-formed length is below it.
 -- The test is the value, not one bit: 2^33 is above the bound too.
 -- Overflow during the digit fold returns this same sentinel.
--- A declared body longer than 16384, and still below the bound, is
+-- A declared body longer than bodyLimit, and still below the bound, is
 -- streamed by the host when the length is within --max-body.
 -- Above that max the host answers 413 and does not read the body.
 -- A closed word, so the C emit is a literal and not a Nat walk.
@@ -815,13 +825,341 @@ def expApply : run Π (+ fl : U64) → Π (+ raw : Slice) → U64 :=
             | true => withBit (withBit fl (toU64 1024)) (toU64 2048)
             | false => withBit (withBit fl (toU64 1024)) (toU64 4096))
 
+-- Host field-value, after OWS is trimmed.
+-- 0 valid and non-empty, 1 empty, 2 not a host.
+-- RFC 3986 host, then an optional ":" port of *DIGIT.
+-- reg-name is unreserved / pct-encoded / sub-delims, except a raw
+-- comma. A comma is how a recipient combines repeated Host lines
+-- (RFC 9110 5.3, RFC 9112 3.2), so one field that already contains
+-- a comma is more than one host. Percent-encoded %2C stays a single
+-- reg-name. "@" and "/" are userinfo and path, not a host.
+-- IP-literal is "[" IPv6address / IPvFuture "]". An IPv6 address
+-- needs a colon, so a dotted quad in brackets is not a host.
+-- dec-octet rejects a leading zero. IPvFuture is lowercase "v".
+unboxed data Ho : Type where
+  ho : Π (+ ph : U64) → Π (+ n1 : U64) → Π (+ n2 : U64) → Π (+ n3 : U64) → Π (+ n4 : U64) → Π (+ fl : U64) → Ho
+
+def hoBad : run Ho :=
+  ho (toU64 9) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def hoUnres : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) →
+    or (or (isAlpha b) (isDigit b))
+      (or (u8eq b (toU8 45))
+        (or (u8eq b (toU8 46))
+          (or (u8eq b (toU8 95)) (u8eq b (toU8 126)))))
+
+def hoSubNc : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) →
+    or (u8eq b (toU8 33))
+      (or (u8eq b (toU8 36))
+        (or (u8eq b (toU8 38))
+          (or (u8eq b (toU8 39))
+            (or (u8eq b (toU8 40))
+              (or (u8eq b (toU8 41))
+                (or (u8eq b (toU8 42))
+                  (or (u8eq b (toU8 43))
+                    (or (u8eq b (toU8 59)) (u8eq b (toU8 61))))))))))
+
+def hoSub : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) → or (hoSubNc b) (u8eq b (toU8 44))
+
+def hoRegC : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) → or (hoUnres b) (hoSubNc b)
+
+def hoVTail : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) → or (or (hoUnres b) (hoSub b)) (u8eq b (toU8 58))
+
+-- Bit 1 compression, 2 previous byte was a colon, 4 a non-digit in
+-- the current h16, 8 inside the IPv4 tail, 16 a colon was seen,
+-- 32 the current dec-octet began with 0, 64 the previous bytes
+-- were the second colon of "::".
+def hoClrGroup : run Π (+ fl : U64) → U64 :=
+  λ (+ fl : U64) →
+    noBit (noBit (noBit (noBit fl (toU64 2)) (toU64 4)) (toU64 32)) (toU64 64)
+
+def hoCommitFl : run Π (+ fl : U64) → U64 :=
+  λ (+ fl : U64) → withBit (withBit (hoClrGroup fl) (toU64 2)) (toU64 16)
+
+def hoV4Fl : run Π (+ fl : U64) → U64 :=
+  λ (+ fl : U64) → withBit (hoClrGroup fl) (toU64 8)
+
+def hoDec : run Π (+ n1 : U64) → Π (+ n3 : U64) → Π (+ fl : U64) → Bool :=
+  λ (+ n1 : U64) → λ (+ n3 : U64) → λ (+ fl : U64) →
+    and (not (has fl (toU64 4)))
+      (and (not (u64nil n1))
+        (and (u64lt n1 (toU64 4))
+          (and (not (and (has fl (toU64 32)) (u64lt (toU64 1) n1)))
+            (u64lt n3 (toU64 256)))))
+
+def hoGroupsOk : run Π (+ n2 : U64) → Π (+ fl : U64) → Bool :=
+  λ (+ n2 : U64) → λ (+ fl : U64) →
+    match (has fl (toU64 1)) motive (λ _ → Bool)
+      | true => not (u64lt (toU64 7) n2)
+      | false => not (u64lt (toU64 8) n2)
+
+def hoFit : run Π (+ total : U64) → Π (+ fl : U64) → Bool :=
+  λ (+ total : U64) → λ (+ fl : U64) →
+    match (has fl (toU64 1)) motive (λ _ → Bool)
+      | true => not (u64lt (toU64 7) total)
+      | false => u64eq total (toU64 8)
+
+def hoV6Hex : run Π (+ n1 : U64) → Π (+ n2 : U64) → Π (+ n3 : U64) → Π (+ n4 : U64) → Π (+ fl : U64) → Π (+ b : U8) → Ho :=
+  λ (+ n1 : U64) → λ (+ n2 : U64) → λ (+ n3 : U64) → λ (+ n4 : U64) → λ (+ fl : U64) → λ (+ b : U8) →
+    match (u64lt (toU64 3) n1) motive (λ _ → Ho)
+      | true => hoBad
+      | false =>
+          (match (isDigit b) motive (λ _ → Ho)
+            | true =>
+                (match (and (u64nil n1) (u8eq b (toU8 48))) motive (λ _ → Ho)
+                  | true => ho (toU64 5) (addi n1 (toU64 1)) n2 (addi (muli n3 (toU64 10)) (asU64 (subi b (toU8 48)))) n4 (withBit (noBit (noBit fl (toU64 2)) (toU64 64)) (toU64 32))
+                  | false => ho (toU64 5) (addi n1 (toU64 1)) n2 (addi (muli n3 (toU64 10)) (asU64 (subi b (toU8 48)))) n4 (noBit (noBit fl (toU64 2)) (toU64 64)))
+            | false => ho (toU64 5) (addi n1 (toU64 1)) n2 n3 n4 (withBit (noBit (noBit fl (toU64 2)) (toU64 64)) (toU64 4)))
+
+def hoV6Colon : run Π (+ n1 : U64) → Π (+ n2 : U64) → Π (+ n4 : U64) → Π (+ fl : U64) → Ho :=
+  λ (+ n1 : U64) → λ (+ n2 : U64) → λ (+ n4 : U64) → λ (+ fl : U64) →
+    match (has fl (toU64 8)) motive (λ _ → Ho)
+      | true => hoBad
+      | false =>
+          (match (u64nil n1) motive (λ _ → Ho)
+            | true =>
+                (match (has fl (toU64 2)) motive (λ _ → Ho)
+                  | true =>
+                      (match (has fl (toU64 1)) motive (λ _ → Ho)
+                        | true => hoBad
+                        | false => ho (toU64 5) (toU64 0) n2 (toU64 0) n4 (withBit (withBit (withBit (withBit fl (toU64 1)) (toU64 64)) (toU64 16)) (toU64 2)))
+                  | false =>
+                      (match (and (u64nil n2) (and (not (has fl (toU64 1))) (not (has fl (toU64 16))))) motive (λ _ → Ho)
+                        | true => ho (toU64 5) (toU64 0) n2 (toU64 0) n4 (withBit (withBit fl (toU64 2)) (toU64 16))
+                        | false => hoBad))
+            | false =>
+                (match (hoGroupsOk (addi n2 (toU64 1)) fl) motive (λ _ → Ho)
+                  | true => ho (toU64 5) (toU64 0) (addi n2 (toU64 1)) (toU64 0) n4 (hoCommitFl fl)
+                  | false => hoBad))
+
+def hoV6Dot : run Π (+ n1 : U64) → Π (+ n2 : U64) → Π (+ n3 : U64) → Π (+ n4 : U64) → Π (+ fl : U64) → Ho :=
+  λ (+ n1 : U64) → λ (+ n2 : U64) → λ (+ n3 : U64) → λ (+ n4 : U64) → λ (+ fl : U64) →
+    match (hoDec n1 n3 fl) motive (λ _ → Ho)
+      | true =>
+          (match (has fl (toU64 8)) motive (λ _ → Ho)
+            | true =>
+                (match (u64lt (toU64 3) (addi n4 (toU64 1))) motive (λ _ → Ho)
+                  | true => hoBad
+                  | false => ho (toU64 5) (toU64 0) n2 (toU64 0) (addi n4 (toU64 1)) (hoV4Fl fl))
+            | false => ho (toU64 5) (toU64 0) n2 (toU64 0) (toU64 1) (hoV4Fl fl))
+      | false => hoBad
+
+def hoV6Close : run Π (+ n1 : U64) → Π (+ n2 : U64) → Π (+ n3 : U64) → Π (+ n4 : U64) → Π (+ fl : U64) → Ho :=
+  λ (+ n1 : U64) → λ (+ n2 : U64) → λ (+ n3 : U64) → λ (+ n4 : U64) → λ (+ fl : U64) →
+    match (has fl (toU64 8)) motive (λ _ → Ho)
+      | true =>
+          (match (and (hoDec n1 n3 fl) (u64eq (addi n4 (toU64 1)) (toU64 4))) motive (λ _ → Ho)
+            | true =>
+                (match (and (has fl (toU64 16)) (hoFit (addi n2 (toU64 2)) fl)) motive (λ _ → Ho)
+                  | true => ho (toU64 8) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                  | false => hoBad)
+            | false => hoBad)
+      | false =>
+          (match (u64nil n1) motive (λ _ → Ho)
+            | true =>
+                (match (and (has fl (toU64 64)) (and (has fl (toU64 16)) (hoFit n2 fl))) motive (λ _ → Ho)
+                  | true => ho (toU64 8) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                  | false => hoBad)
+            | false =>
+                (match (hoGroupsOk (addi n2 (toU64 1)) fl) motive (λ _ → Ho)
+                  | true =>
+                      (match (and (has fl (toU64 16)) (hoFit (addi n2 (toU64 1)) fl)) motive (λ _ → Ho)
+                        | true => ho (toU64 8) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                        | false => hoBad)
+                  | false => hoBad))
+
+def hoV6Byte : run Π (+ n1 : U64) → Π (+ n2 : U64) → Π (+ n3 : U64) → Π (+ n4 : U64) → Π (+ fl : U64) → Π (+ b : U8) → Ho :=
+  λ (+ n1 : U64) → λ (+ n2 : U64) → λ (+ n3 : U64) → λ (+ n4 : U64) → λ (+ fl : U64) → λ (+ b : U8) →
+    match (isHex b) motive (λ _ → Ho)
+      | true => hoV6Hex n1 n2 n3 n4 fl b
+      | false =>
+          (match (u8eq b (toU8 58)) motive (λ _ → Ho)
+            | true => hoV6Colon n1 n2 n4 fl
+            | false =>
+                (match (u8eq b (toU8 46)) motive (λ _ → Ho)
+                  | true => hoV6Dot n1 n2 n3 n4 fl
+                  | false =>
+                      (match (u8eq b (toU8 93)) motive (λ _ → Ho)
+                        | true => hoV6Close n1 n2 n3 n4 fl
+                        | false => hoBad)))
+
+def hoOpen : run Π (+ b : U8) → Ho :=
+  λ (+ b : U8) →
+    match (u8eq b (toU8 118)) motive (λ _ → Ho)
+      | true => ho (toU64 6) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | false =>
+          (match (or (isHex b) (u8eq b (toU8 58))) motive (λ _ → Ho)
+            | true => hoV6Byte (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) b
+            | false => hoBad)
+
+def hoRegByte : run Π (+ n1 : U64) → Π (+ b : U8) → Ho :=
+  λ (+ n1 : U64) → λ (+ b : U8) →
+    match (hoRegC b) motive (λ _ → Ho)
+      | true => ho (toU64 0) (addi n1 (toU64 1)) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | false =>
+          (match (u8eq b (toU8 37)) motive (λ _ → Ho)
+            | true => ho (toU64 1) n1 (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | false =>
+                (match (u8eq b (toU8 58)) motive (λ _ → Ho)
+                  | true =>
+                      (match (u64nil n1) motive (λ _ → Ho)
+                        | true => hoBad
+                        | false => ho (toU64 3) (toU64 0) n1 (toU64 0) (toU64 0) (toU64 0))
+                  | false =>
+                      (match (and (u8eq b (toU8 91)) (u64nil n1)) motive (λ _ → Ho)
+                        | true => ho (toU64 4) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                        | false => hoBad)))
+
+def hoPct1 : run Π (+ n1 : U64) → Π (+ b : U8) → Ho :=
+  λ (+ n1 : U64) → λ (+ b : U8) →
+    match (isHex b) motive (λ _ → Ho)
+      | true => ho (toU64 2) n1 (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | false => hoBad
+
+def hoPct2 : run Π (+ n1 : U64) → Π (+ b : U8) → Ho :=
+  λ (+ n1 : U64) → λ (+ b : U8) →
+    match (isHex b) motive (λ _ → Ho)
+      | true => ho (toU64 0) (addi n1 (toU64 1)) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | false => hoBad
+
+def hoPortB : run Π (+ ph : U64) → Π (+ b : U8) → Ho :=
+  λ (+ ph : U64) → λ (+ b : U8) →
+    match (isDigit b) motive (λ _ → Ho)
+      | true => ho ph (toU64 0) (toU64 1) (toU64 0) (toU64 0) (toU64 0)
+      | false => hoBad
+
+def hoVFut : run Π (+ n1 : U64) → Π (+ b : U8) → Ho :=
+  λ (+ n1 : U64) → λ (+ b : U8) →
+    match (isHex b) motive (λ _ → Ho)
+      | true => ho (toU64 6) (addi n1 (toU64 1)) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | false =>
+          (match (and (u8eq b (toU8 46)) (not (u64nil n1))) motive (λ _ → Ho)
+            | true => ho (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | false => hoBad)
+
+def hoVTailB : run Π (+ n1 : U64) → Π (+ b : U8) → Ho :=
+  λ (+ n1 : U64) → λ (+ b : U8) →
+    match (u8eq b (toU8 93)) motive (λ _ → Ho)
+      | true =>
+          (match (u64nil n1) motive (λ _ → Ho)
+            | true => hoBad
+            | false => ho (toU64 8) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0))
+      | false =>
+          (match (hoVTail b) motive (λ _ → Ho)
+            | true => ho (toU64 7) (addi n1 (toU64 1)) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | false => hoBad)
+
+def hoAfterB : run Π (+ b : U8) → Ho :=
+  λ (+ b : U8) →
+    match (u8eq b (toU8 58)) motive (λ _ → Ho)
+      | true => ho (toU64 10) (toU64 0) (toU64 1) (toU64 0) (toU64 0) (toU64 0)
+      | false => hoBad
+
+def hoByte : run Π (+ st : Ho) → Π (+ b : U8) → Ho :=
+  λ (+ st : Ho) → λ (+ b : U8) →
+    match st motive (λ _ → Ho)
+      | ho ph n1 n2 n3 n4 fl =>
+          (match (u64eq ph (toU64 9)) motive (λ _ → Ho)
+            | true => st
+            | false =>
+                (match (u64eq ph (toU64 0)) motive (λ _ → Ho)
+                  | true => hoRegByte n1 b
+                  | false =>
+                      (match (u64eq ph (toU64 1)) motive (λ _ → Ho)
+                        | true => hoPct1 n1 b
+                        | false =>
+                            (match (u64eq ph (toU64 2)) motive (λ _ → Ho)
+                              | true => hoPct2 n1 b
+                              | false =>
+                                  (match (or (u64eq ph (toU64 3)) (u64eq ph (toU64 10))) motive (λ _ → Ho)
+                                    | true => hoPortB ph b
+                                    | false =>
+                                        (match (u64eq ph (toU64 4)) motive (λ _ → Ho)
+                                          | true => hoOpen b
+                                          | false =>
+                                              (match (u64eq ph (toU64 5)) motive (λ _ → Ho)
+                                                | true => hoV6Byte n1 n2 n3 n4 fl b
+                                                | false =>
+                                                    (match (u64eq ph (toU64 6)) motive (λ _ → Ho)
+                                                      | true => hoVFut n1 b
+                                                      | false =>
+                                                          (match (u64eq ph (toU64 7)) motive (λ _ → Ho)
+                                                            | true => hoVTailB n1 b
+                                                            | false => hoAfterB b)))))))))
+
+def hoStart : run Ho :=
+  ho (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def hoFinish : run Π (+ st : Ho) → U64 :=
+  λ (+ st : Ho) →
+    match st motive (λ _ → U64)
+      | ho ph n1 n2 _n3 _n4 _fl =>
+          (match (u64eq ph (toU64 9)) motive (λ _ → U64)
+            | true => toU64 2
+            | false =>
+                (match (u64eq ph (toU64 0)) motive (λ _ → U64)
+                  | true =>
+                      (match (u64nil n1) motive (λ _ → U64)
+                        | true => toU64 2
+                        | false => toU64 0)
+                  | false =>
+                      (match (u64eq ph (toU64 3)) motive (λ _ → U64)
+                        | true =>
+                            (match (u64nil n2) motive (λ _ → U64)
+                              | true => toU64 2
+                              | false => toU64 0)
+                        | false =>
+                            (match (or (u64eq ph (toU64 8)) (u64eq ph (toU64 10))) motive (λ _ → U64)
+                              | true => toU64 0
+                              | false => toU64 2))))
+
+def hostClass : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (isEmpty s) motive (λ _ → U64)
+      | true => toU64 1
+      | false =>
+          hoFinish (sliceFold Ho hoStart
+            (λ (b : U8) → λ (_r : Slice) → λ (st : Ho) → hoByte st b)
+            s)
+
+def originForm : run Π (+ s : Slice) → Bool :=
+  λ (+ s : Slice) →
+    match (sliceGet (targetView s) (toU64 0)) motive (λ _ → Bool)
+      | wsome b => u8eq b (toU8 47)
+      | wnone => false
+
+-- Class 2 is not a host, on every version. Class 1 is an empty
+-- field. HTTP/1.1 origin-form has no authority of its own, so an
+-- empty Host is missing (RFC 9112 3.2). Asterisk-form and
+-- absolute-form may carry an empty Host. HTTP/1.0 may omit it.
+def hostFlagsOf : run Π (+ buf : Slice) → Π (+ fl : U64) → Π (+ cls : U64) → U64 :=
+  λ (+ buf : Slice) → λ (+ fl : U64) → λ (+ cls : U64) →
+    match (u64eq cls (toU64 2)) motive (λ _ → U64)
+      | true => withBit fl (toU64 32)
+      | false =>
+          (match (u64eq cls (toU64 1)) motive (λ _ → U64)
+            | true =>
+                (match (and (not (spanEq (versionTok buf) b"HTTP/1.0")) (originForm buf)) motive (λ _ → U64)
+                  | true => withBit fl (toU64 32)
+                  | false => fl)
+            | false => fl)
+
+def hostFlags : run Π (+ buf : Slice) → Π (+ fl : U64) → Π (+ raw : Slice) → U64 :=
+  λ (+ buf : Slice) → λ (+ fl : U64) → λ (+ raw : Slice) →
+    hostFlagsOf buf fl (hostClass raw)
+
 def finishKnown : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → Π (+ mark : U64) → HSt :=
   λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) → λ (+ mark : U64) →
     match (u64eq wh (toU64 1)) motive (λ _ → HSt)
       | true => nextLine i (clFlags fl (valueSlice buf mark (contentEnd buf i ls))) (clValue fl cl (valueSlice buf mark (contentEnd buf i ls))) aS aL
       | false =>
           (match (u64eq wh (toU64 2)) motive (λ _ → HSt)
-            | true => nextLine i fl cl (hostBump aS) (toU64 0)
+            | true => nextLine i (hostFlags buf fl (valueSlice buf mark (contentEnd buf i ls))) cl (hostBump aS) (toU64 0)
             | false =>
                 (match (u64eq wh (toU64 3)) motive (λ _ → HSt)
                   | true => nextLine i (finishConn (slice buf mark (subi (contentEnd buf i ls) mark)) fl) cl aS aL
@@ -1250,8 +1588,8 @@ def expectCode : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) → expectCodeSt (scan s)
 
 -- A body the header scan will not buffer. Headers must be finished,
--- Content-Length must be past 16384, and those bytes must not all be
--- here yet. 16384 itself stays on the buffered path.
+-- Content-Length must be past bodyLimit, and those bytes must not all be
+-- here yet. bodyLimit itself stays on the buffered path.
 def streamLenSt : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
   λ (+ st : HSt) → λ (+ s : Slice) →
     and (headersDone s) (and (bodyShortSt st s) (gt16384 (contentLengthSt st)))
@@ -1274,9 +1612,14 @@ def isHex : run Π (+ b : U8) → Bool :=
 -- 7 the LF after a trailer line, 8 done, 9 bad.
 -- fl: 4 this is the last chunk, 8 a size digit was seen, 16 the
 -- trailer line has a colon, 32 the trailer line has a byte, 64 the
--- trailer line is the blank line. Extensions are skipped. Trailers
--- are checked for one colon and then dropped. A size that does not
--- fit in U64 is bad. The host compares rem and total with max body.
+-- trailer line is the blank line. While ph is 1, acc is the
+-- chunk-ext state: a bare ";" , a token that is not tchar, or a CTL
+-- is bad (RFC 9112 7.1.1). BWS after a size digit is that grammar's
+-- leading BWS and must be followed by ";". A well-formed extension
+-- is ignored.
+-- Trailers are checked for one colon and then dropped. A size that
+-- does not fit in U64 is bad. The host compares rem and total with
+-- max body.
 unboxed data Ck : Type where
   ck : Π (+ ph : U64) → Π (+ acc : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck
 
@@ -1309,19 +1652,188 @@ def ckSize : run Π (+ acc : U64) → Π (+ total : U64) → Π (+ fl : U64) →
                               | true => ck (toU64 2) (toU64 0) acc total (withBit (noBit fl (toU64 8)) (toU64 4)) (addi at (toU64 1))
                               | false => ck (toU64 2) (toU64 0) acc total (noBit fl (toU64 8)) (addi at (toU64 1)))
                         | false => ckFail total (addi at (toU64 1)))
+                  | false =>
+                      (match (and (leadWS b) (has fl (toU64 8))) motive (λ _ → Ck)
+                        | true => ck (toU64 1) (toU64 8) acc total (noBit fl (toU64 8)) (addi at (toU64 1))
+                        | false => ckFail total (addi at (toU64 1)))))
+
+-- chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+-- acc 0 is just after ";", 1 inside the name, 2 BWS after the name,
+-- 3 after "=", 4 inside a token value, 5 inside a quoted-string,
+-- 6 just after the closing quote, 7 the byte of a quoted-pair,
+-- 8 BWS that must be followed by another ";". A size digit followed
+-- by SP or HTAB enters 8 with the size in rem: more BWS stays in 8,
+-- ";" starts the name, and CR or a digit is bad (`5 \r\n`, `5 5;x`).
+-- CR ends the extension only in 1, 4, and 6. qdtext and quoted-pair
+-- are RFC 9110 5.6.4.
+def ckExtGo : run Π (+ ext : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ ext : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    ck (toU64 1) ext rem total fl (addi at (toU64 1))
+
+def ckExtEnd : run Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (u64nil rem) motive (λ _ → Ck)
+      | true => ck (toU64 2) (toU64 0) rem total (withBit fl (toU64 4)) (addi at (toU64 1))
+      | false => ck (toU64 2) (toU64 0) rem total fl (addi at (toU64 1))
+
+def qdOk : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) →
+    or (u8eq b (toU8 9))
+      (or (u8eq b (toU8 32))
+        (or (u8eq b (toU8 33))
+          (or (and (not (u8lt b (toU8 35))) (not (u8lt (toU8 91) b)))
+            (or (and (not (u8lt b (toU8 93))) (not (u8lt (toU8 126) b)))
+              (not (u8lt b (toU8 128)))))))
+
+def qpOk : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) →
+    or (u8eq b (toU8 9))
+      (or (u8eq b (toU8 32))
+        (or (and (not (u8lt b (toU8 33))) (not (u8lt (toU8 126) b)))
+          (not (u8lt b (toU8 128)))))
+
+def ckX0 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (leadWS b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 0) rem total fl at
+      | false =>
+          (match (isTchar b) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 1) rem total fl at
+            | false => ckFail total (addi at (toU64 1)))
+
+def ckX1 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (isTchar b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 1) rem total fl at
+      | false =>
+          (match (leadWS b) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 2) rem total fl at
+            | false =>
+                (match (u8eq b (toU8 61)) motive (λ _ → Ck)
+                  | true => ckExtGo (toU64 3) rem total fl at
+                  | false =>
+                      (match (u8eq b (toU8 59)) motive (λ _ → Ck)
+                        | true => ckExtGo (toU64 0) rem total fl at
+                        | false => ckFail total (addi at (toU64 1)))))
+
+def ckX2 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (leadWS b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 2) rem total fl at
+      | false =>
+          (match (u8eq b (toU8 61)) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 3) rem total fl at
+            | false =>
+                (match (u8eq b (toU8 59)) motive (λ _ → Ck)
+                  | true => ckExtGo (toU64 0) rem total fl at
                   | false => ckFail total (addi at (toU64 1))))
 
-def ckExt : run Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Π (+ b : U8) → Ck :=
-  λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) → λ (+ b : U8) →
-    match (u8eq b (toU8 13)) motive (λ _ → Ck)
-      | true =>
-          (match (u64nil rem) motive (λ _ → Ck)
-            | true => ck (toU64 2) (toU64 0) rem total (withBit fl (toU64 4)) (addi at (toU64 1))
-            | false => ck (toU64 2) (toU64 0) rem total fl (addi at (toU64 1)))
+def ckX3 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (leadWS b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 3) rem total fl at
       | false =>
-          (match (u8eq b (toU8 10)) motive (λ _ → Ck)
-            | true => ckFail total (addi at (toU64 1))
-            | false => ck (toU64 1) (toU64 0) rem total fl (addi at (toU64 1)))
+          (match (isTchar b) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 4) rem total fl at
+            | false =>
+                (match (u8eq b (toU8 34)) motive (λ _ → Ck)
+                  | true => ckExtGo (toU64 5) rem total fl at
+                  | false => ckFail total (addi at (toU64 1))))
+
+def ckX4 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (isTchar b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 4) rem total fl at
+      | false =>
+          (match (leadWS b) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 8) rem total fl at
+            | false =>
+                (match (u8eq b (toU8 59)) motive (λ _ → Ck)
+                  | true => ckExtGo (toU64 0) rem total fl at
+                  | false => ckFail total (addi at (toU64 1))))
+
+def ckX5 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (u8eq b (toU8 34)) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 6) rem total fl at
+      | false =>
+          (match (u8eq b (toU8 92)) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 7) rem total fl at
+            | false =>
+                (match (qdOk b) motive (λ _ → Ck)
+                  | true => ckExtGo (toU64 5) rem total fl at
+                  | false => ckFail total (addi at (toU64 1))))
+
+def ckX6 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (leadWS b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 8) rem total fl at
+      | false =>
+          (match (u8eq b (toU8 59)) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 0) rem total fl at
+            | false => ckFail total (addi at (toU64 1)))
+
+def ckX7 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (qpOk b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 5) rem total fl at
+      | false => ckFail total (addi at (toU64 1))
+
+def ckX8 : run Π (+ b : U8) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
+  λ (+ b : U8) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
+    match (leadWS b) motive (λ _ → Ck)
+      | true => ckExtGo (toU64 8) rem total fl at
+      | false =>
+          (match (u8eq b (toU8 59)) motive (λ _ → Ck)
+            | true => ckExtGo (toU64 0) rem total fl at
+            | false => ckFail total (addi at (toU64 1)))
+
+def ckExtCrOk : run Π (+ ext : U64) → Bool :=
+  λ (+ ext : U64) →
+    or (u64eq ext (toU64 1))
+      (or (u64eq ext (toU64 4)) (u64eq ext (toU64 6)))
+
+def ckExtOn : run Π (+ ext : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Π (+ b : U8) → Ck :=
+  λ (+ ext : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) → λ (+ b : U8) →
+    match (u64eq ext (toU64 0)) motive (λ _ → Ck)
+      | true => ckX0 b rem total fl at
+      | false =>
+          (match (u64eq ext (toU64 1)) motive (λ _ → Ck)
+            | true => ckX1 b rem total fl at
+            | false =>
+                (match (u64eq ext (toU64 2)) motive (λ _ → Ck)
+                  | true => ckX2 b rem total fl at
+                  | false =>
+                      (match (u64eq ext (toU64 3)) motive (λ _ → Ck)
+                        | true => ckX3 b rem total fl at
+                        | false =>
+                            (match (u64eq ext (toU64 4)) motive (λ _ → Ck)
+                              | true => ckX4 b rem total fl at
+                              | false =>
+                                  (match (u64eq ext (toU64 5)) motive (λ _ → Ck)
+                                    | true => ckX5 b rem total fl at
+                                    | false =>
+                                        (match (u64eq ext (toU64 6)) motive (λ _ → Ck)
+                                          | true => ckX6 b rem total fl at
+                                          | false =>
+                                              (match (u64eq ext (toU64 7)) motive (λ _ → Ck)
+                                                | true => ckX7 b rem total fl at
+                                                | false =>
+                                                    (match (u64eq ext (toU64 8)) motive (λ _ → Ck)
+                                                      | true => ckX8 b rem total fl at
+                                                      | false => ckFail total (addi at (toU64 1))))))))))
+
+def ckExt : run Π (+ ext : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Π (+ b : U8) → Ck :=
+  λ (+ ext : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) → λ (+ b : U8) →
+    match (u8eq b (toU8 10)) motive (λ _ → Ck)
+      | true => ckFail total (addi at (toU64 1))
+      | false =>
+          (match (u8eq b (toU8 13)) motive (λ _ → Ck)
+            | true =>
+                (match (ckExtCrOk ext) motive (λ _ → Ck)
+                  | true => ckExtEnd rem total fl at
+                  | false => ckFail total (addi at (toU64 1)))
+            | false => ckExtOn ext rem total fl at b)
 
 def ckSizeLf : run Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Π (+ b : U8) → Ck :=
   λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) → λ (+ b : U8) →
@@ -1406,7 +1918,7 @@ def ckByte : run Π (+ st : Ck) → Π (+ b : U8) → Ck :=
                   | true => ckSize acc total fl at b
                   | false =>
                       (match (u64eq ph (toU64 1)) motive (λ _ → Ck)
-                        | true => ckExt rem total fl at b
+                        | true => ckExt acc rem total fl at b
                         | false =>
                             (match (u64eq ph (toU64 2)) motive (λ _ → Ck)
                               | true => ckSizeLf rem total fl at b
@@ -1557,16 +2069,19 @@ def chunkStatusAt : run Π (+ hend : U64) → Π (+ s : Slice) → Status :=
                 (match (u64eq ph (toU64 8)) motive (λ _ → Status)
                   | true => status-ok
                   | false =>
-                      (match (u64lt (toU64 16384) (tailLenAt hend s)) motive (λ _ → Status)
+                      (match (u64lt bodyLimit (tailLenAt hend s)) motive (λ _ → Status)
                         | true => status-ok
                         | false => status-need-more)))
 
 -- Field names are non-empty tchar tokens (RFC 9110 5.6.2). A field
 -- value is VCHAR, SP, HTAB, or obs-text (RFC 9110 5.5): NUL and any
 -- other CTL reject the block, and so does a CR that is not the CR of
--- CRLF (RFC 9112 2.2). The request line rejects CTL as well, so a NUL
--- in the target is malformed. The walk is the header bytes only, and
--- only once the blank line is present. It does not read the body.
+-- CRLF (RFC 9112 2.2). The request line is SP or VCHAR: CTL is
+-- rejected, and so is any byte at or above 128. A NUL in the target
+-- is malformed, and so is a raw non-ASCII or overlong-UTF-8 byte.
+-- Percent-encoded octets are ASCII and stay. obs-text in a field
+-- value stays. The walk is the header bytes only, and only once the
+-- blank line is present. It does not read the body.
 -- Phase 0 is the request line, 1 a field name, 2 a field value, and
 -- 3 the bytes after the blank line. Bit 4 is a pending CR. Bit 8
 -- rejects. The name length sits above those four bits.
@@ -1576,6 +2091,10 @@ def chunkStatusAt : run Π (+ hend : U64) → Π (+ s : Slice) → Status :=
 def isCtl : run Π (+ b : U8) → Bool :=
   λ (+ b : U8) →
     or (u8eq b (toU8 127)) (u8lt b (toU8 32))
+
+-- Request-line bytes are SP and VCHAR. obs-text is not a target.
+def isReqByte : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) → and (not (isCtl b)) (u8lt b (toU8 128))
 
 def hdPh : run Π (a : U64) → U64 :=
   λ (a : U64) → andi a (toU64 3)
@@ -1631,7 +2150,10 @@ def hdSee : run Π (+ b : U8) → Π (+ a : U64) → U64 :=
                       (match (and (u64eq (hdPh a) (toU64 2)) (u8eq b (toU8 9))) motive (λ _ → U64)
                         | true => a
                         | false => withBit a (toU64 8))
-                  | false => a))
+                  | false =>
+                      (match (and (u64eq (hdPh a) (toU64 0)) (not (u8lt b (toU8 128)))) motive (λ _ → U64)
+                        | true => withBit a (toU64 8)
+                        | false => a)))
 
 def hdByte : run Π (+ b : U8) → Π (+ a : U64) → U64 :=
   λ (+ b : U8) → λ (+ a : U64) →
@@ -1671,10 +2193,10 @@ def clsStep : run Π (ok : Bool) → Π (+ acc : U64) → U64 :=
             | false => ori acc leadStop)
       | false => acc
 
-def skipCtl : run Π (+ s : Slice) → U64 :=
+def skipReq : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
     sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → clsStep (not (isCtl b)) acc)
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → clsStep (isReqByte b) acc)
       s
 
 def skipName : run Π (+ s : Slice) → U64 :=
@@ -1723,7 +2245,7 @@ def hdLine : run Π (+ i : U64) → Π (+ a : U64) → Π (+ sp : Slice) → U64
   λ (+ i : U64) → λ (+ a : U64) → λ (+ sp : Slice) →
     match (u64eq (hdPh a) (toU64 0)) motive (λ _ → U64)
       | true =>
-          (match (spanAll (skipCtl sp) sp) motive (λ _ → U64)
+          (match (spanAll (skipReq sp) sp) motive (λ _ → U64)
             | true => hdPack (toU64 1) (addi i (toU64 1))
             | false => withBit a (toU64 8))
       | false =>
@@ -1781,7 +2303,7 @@ def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) 
       | false =>
           (match (headersDoneAt hend s) motive (λ _ → Status)
             | true =>
-                (match (gt16384 (headerEndAt hend s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (headerEndAt hend s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false =>
                       (match (lineOk s) motive (λ _ → Status)
@@ -1806,7 +2328,7 @@ def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) 
                               | false => status-malformed)
                         | false => status-malformed))
             | false =>
-                (match (gt16384 (sliceLen s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false => status-need-more))
 
@@ -1899,7 +2421,7 @@ def chunkScan : run Π (+ s : Slice) → Ck :=
       (bodyTail s)
 
 -- One scan. Bad framing is malformed. A finished body is ok. A tail
--- already longer than 16384 is ok so the host can stream it. Anything
+-- already longer than bodyLimit is ok so the host can stream it. Anything
 -- shorter, including a header block with no chunk bytes yet, waits.
 def chunkStatus : run Π (+ s : Slice) → Status :=
   λ (+ s : Slice) →
@@ -1911,7 +2433,7 @@ def chunkStatus : run Π (+ s : Slice) → Status :=
                 (match (u64eq ph (toU64 8)) motive (λ _ → Status)
                   | true => status-ok
                   | false =>
-                      (match (u64lt (toU64 16384) (tailLen s)) motive (λ _ → Status)
+                      (match (u64lt bodyLimit (tailLen s)) motive (λ _ → Status)
                         | true => status-ok
                         | false => status-need-more)))
 
@@ -1926,7 +2448,7 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
       | false =>
           (match (headersDone s) motive (λ _ → Status)
             | true =>
-                (match (gt16384 (headerEnd s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (headerEnd s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false =>
                       (match (lineOk s) motive (λ _ → Status)
@@ -1951,7 +2473,7 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
                               | false => status-malformed)
                         | false => status-malformed))
             | false =>
-                (match (gt16384 (sliceLen s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false => status-need-more))
 
@@ -2001,13 +2523,78 @@ def streamTakeSt : run Π (+ st : HSt) → Π (+ s : Slice) → U64 :=
                       (match (or (u64eq ph (toU64 8)) (u64eq ph (toU64 9))) motive (λ _ → U64)
                         | true => toU64 0
                         | false =>
-                            (match (u64lt (toU64 16384) (tailLen s)) motive (λ _ → U64)
+                            (match (u64lt bodyLimit (tailLen s)) motive (λ _ → U64)
                               | true => toU64 1
                               | false => toU64 0)))
             | false => toU64 0)
 
 def streamTake : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) → streamTakeSt (scan s) s
+
+-- The request frame is the bytes this read depends on.
+-- frameEnd is framedEnd when the status is not need-more and that
+-- end sits strictly inside the buffer. The host may then reuse a
+-- read of those bytes for any longer buffer that starts with them.
+-- Every other slice is its own frame: the whole length. framedEnd
+-- equal to the length is not a frame. A request that fills the
+-- buffer, a streaming body, and an unfinished chunk all report
+-- that, and a longer buffer is a different read. A short
+-- Content-Length body reports framedEnd at the header while the
+-- status is still need-more, so that end is not a frame either.
+def statusNeed : run Π (st : Status) → Bool :=
+  λ (st : Status) →
+    match st motive (λ _ → Bool)
+      | status-ok => false
+      | status-malformed => false
+      | status-need-more => true
+      | status-unimplemented => false
+
+def frameCut : run Π (+ end : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ end : U64) → λ (+ s : Slice) →
+    match (u64lt end (sliceLen s)) motive (λ _ → U64)
+      | true => end
+      | false => sliceLen s
+
+def frameEndSt : run Π (+ st : HSt) → Π (+ s : Slice) → U64 :=
+  λ (+ st : HSt) → λ (+ s : Slice) →
+    match (statusNeed (statusOfSt st s)) motive (λ _ → U64)
+      | true => sliceLen s
+      | false => frameCut (framedEndSt st s) s
+
+def frameEnd : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) → frameEndSt (scan s) s
+
+def frameStable : run Π (+ s : Slice) → Bool :=
+  λ (+ s : Slice) → u64lt (frameEnd s) (sliceLen s)
+
+def readSlice : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) → slice s (toU64 0) (frameEnd s)
+
+-- Stored framing words. All four zero is a fresh read: the frame
+-- is frameEnd. A known end that reproduces the fresh scan's header
+-- end and framed end is the same frame. A resume cursor (hend 0
+-- with a nonzero transfer word), a mismatched length, or any other
+-- disagreement is the whole slice.
+def frameZeros : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Bool :=
+  λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    and (u64eq hend (toU64 0))
+      (and (u64eq te (toU64 0))
+        (and (u64eq sawCL (toU64 0)) (u64eq cl (toU64 0))))
+
+def factsMatch : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ s : Slice) → Bool :=
+  λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ s : Slice) →
+    and (endKnown hend s)
+      (and (u64eq hend (headerEnd s))
+        (u64eq (framedEndAt hend te sawCL cl s) (framedEnd s)))
+
+def frameEndAt : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ s : Slice) →
+    match (frameZeros hend te sawCL cl) motive (λ _ → U64)
+      | true => frameEnd s
+      | false =>
+          (match (factsMatch hend te sawCL cl s) motive (λ _ → U64)
+            | true => frameEnd s
+            | false => sliceLen s)
 
 -- Header walk. Mode 0 counts. Mode 1 stores the first value whose
 -- name matches, ignoring ASCII case. The name is the raw span, the
@@ -2495,4 +3082,260 @@ def trailer-empty-name : evidence {statusOf ckTrEmptyName ≡ status-malformed :
 def trailer-empty-value : evidence {statusOf ckTrEmptyVal ≡ status-ok : Status} := refl
 
 def trailer-ok : evidence {statusOf ckTrOk ≡ status-ok : Status} := refl
+
+def host-userinfo : evidence {statusOf b"GET / HTTP/1.1\r\nHost: user@t\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def host-path : evidence {statusOf b"GET / HTTP/1.1\r\nHost: t/x\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def host-empty : evidence {statusOf b"GET / HTTP/1.1\r\nHost: \r\n\r\n" ≡ status-malformed : Status} := refl
+
+def host-empty-10 : evidence {statusOf b"GET / HTTP/1.0\r\nHost: \r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-empty-abs : evidence {statusOf b"GET http://t/ HTTP/1.1\r\nHost: \r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-empty-star : evidence {statusOf b"OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-comma : evidence {statusOf b"GET / HTTP/1.1\r\nHost: t, u\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def host-port : evidence {statusOf b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-v6 : evidence {statusOf b"GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-v6-full : evidence {statusOf b"GET / HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8]\r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-v6-v4 : evidence {statusOf b"GET / HTTP/1.1\r\nHost: [::ffff:192.0.2.1]\r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-bracket-v4 : evidence {statusOf b"GET / HTTP/1.1\r\nHost: [192.0.2.1]\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def host-vfut : evidence {statusOf b"GET / HTTP/1.1\r\nHost: [v1.fe80]\r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-pct : evidence {statusOf b"GET / HTTP/1.1\r\nHost: ex%2Eample.com\r\n\r\n" ≡ status-ok : Status} := refl
+
+def host-pct-comma : evidence {statusOf b"GET / HTTP/1.1\r\nHost: a%2Cb\r\n\r\n" ≡ status-ok : Status} := refl
+
+def opt-slash : evidence {statusOf b"OPTIONS / HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-ok : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5; ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-quote : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"\"\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-semi : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-token : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;bad[=x\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-nul : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;\x00ext\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-eq : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-bws-sp : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-tab : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\t;ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-many : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \t ;ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-cr : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-bws-digit : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 5;x\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-bws-name : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;name\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-bare : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-obs : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"\x80\"\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-qpair : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"x\\\"y\"\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-multi : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a;b=c\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-multi-quote : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=1;b=\"2\";c\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def badTargetUtf : run Slice :=
+  b"GET /caf\xc3\xa9 HTTP/1.1\r\nHost: t\r\n\r\n"
+
+def badTargetOver : run Slice :=
+  b"GET /x/\xc0\xaf HTTP/1.1\r\nHost: t\r\n\r\n"
+
+def okTargetPct : run Slice :=
+  b"GET /caf%C3%A9 HTTP/1.1\r\nHost: t\r\n\r\n"
+
+def okTargetOverPct : run Slice :=
+  b"GET /x/..%C0%AFecho HTTP/1.1\r\nHost: t\r\n\r\n"
+
+def target-utf : evidence {statusOf badTargetUtf ≡ status-malformed : Status} := refl
+
+def target-overlong : evidence {statusOf badTargetOver ≡ status-malformed : Status} := refl
+
+def target-pct : evidence {statusOf okTargetPct ≡ status-ok : Status} := refl
+
+def target-overlong-pct : evidence {statusOf okTargetOverPct ≡ status-ok : Status} := refl
+
+def head-agree-utf : evidence {headOk badTargetUtf ≡ headSlow badTargetUtf : Bool} := refl
+
+def head-agree-over : evidence {headOk badTargetOver ≡ headSlow badTargetOver : Bool} := refl
+
+-- The frame the host memoizes. A finished request with bytes after
+-- it reads the same as that request alone. A short body, an open
+-- header, a bare LF, a streaming body, and a request that fills
+-- its buffer stay keyed on the whole slice.
+
+def loneGet : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def pipeGet : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n\r\nPOST /z HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nZ"
+
+def postLone : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd"
+
+def postPipe : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcdGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def postPart : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nab"
+
+def chunkLone : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+
+def chunkPipeReq : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def chunkOpen : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi"
+
+def openHead : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n"
+
+def bareLf : run Slice :=
+  b"GET / HTTP/1.1\nHost: h\n\n"
+
+def bareMore : run Slice :=
+  b"GET / HTTP/1.1\nHost: h\n\nGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def streamOpen : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 16385\r\n\r\n"
+
+def streamByte : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 16385\r\n\r\nx"
+
+def frame-lone-stable : evidence {frameStable loneGet ≡ false : Bool} := refl
+
+def frame-lone-end : evidence {frameEnd loneGet ≡ sliceLen loneGet : U64} := refl
+
+def frame-lone-slice : evidence {readSlice loneGet ≡ loneGet : Slice} := refl
+
+def frame-pipe-stable : evidence {frameStable pipeGet ≡ true : Bool} := refl
+
+def frame-pipe-end : evidence {frameEnd pipeGet ≡ sliceLen loneGet : U64} := refl
+
+def frame-pipe-slice : evidence {readSlice pipeGet ≡ loneGet : Slice} := refl
+
+def frame-pipe-status : evidence {statusOf pipeGet ≡ statusOf (readSlice pipeGet) : Status} := refl
+
+def frame-pipe-classify : evidence {classify pipeGet ≡ classify (readSlice pipeGet) : Classified} := refl
+
+def frame-pipe-scan : evidence {scan pipeGet ≡ scan (readSlice pipeGet) : HSt} := refl
+
+def frame-pipe-crlf : evidence {crlfEnd pipeGet ≡ crlfEnd (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-method : evidence {methodCode pipeGet ≡ methodCode (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-te : evidence {teCode pipeGet ≡ teCode (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-framed : evidence {framedEnd pipeGet ≡ framedEnd (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-take : evidence {streamTake pipeGet ≡ streamTake (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-body : evidence {bodyView pipeGet ≡ bodyView (readSlice pipeGet) : Slice} := refl
+
+def frame-post-stable : evidence {frameStable postLone ≡ false : Bool} := refl
+
+def frame-post-end : evidence {frameEnd postLone ≡ sliceLen postLone : U64} := refl
+
+def frame-post-pipe-stable : evidence {frameStable postPipe ≡ true : Bool} := refl
+
+def frame-post-pipe-slice : evidence {readSlice postPipe ≡ postLone : Slice} := refl
+
+def frame-post-pipe-classify : evidence {classify postPipe ≡ classify (readSlice postPipe) : Classified} := refl
+
+def frame-post-pipe-scan : evidence {scan postPipe ≡ scan (readSlice postPipe) : HSt} := refl
+
+def frame-post-pipe-crlf : evidence {crlfEnd postPipe ≡ crlfEnd (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-method : evidence {methodCode postPipe ≡ methodCode (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-te : evidence {teCode postPipe ≡ teCode (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-framed : evidence {framedEnd postPipe ≡ framedEnd (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-take : evidence {streamTake postPipe ≡ streamTake (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-body : evidence {bodyView postPipe ≡ bodyView (readSlice postPipe) : Slice} := refl
+
+def frame-part-stable : evidence {frameStable postPart ≡ false : Bool} := refl
+
+def frame-part-end : evidence {frameEnd postPart ≡ sliceLen postPart : U64} := refl
+
+def frame-part-inside : evidence {u64lt (framedEnd postPart) (sliceLen postPart) ≡ true : Bool} := refl
+
+def frame-chunk-stable : evidence {frameStable chunkLone ≡ false : Bool} := refl
+
+def frame-chunk-end : evidence {frameEnd chunkLone ≡ sliceLen chunkLone : U64} := refl
+
+def frame-chunk-pipe-stable : evidence {frameStable chunkPipeReq ≡ true : Bool} := refl
+
+def frame-chunk-pipe-slice : evidence {readSlice chunkPipeReq ≡ chunkLone : Slice} := refl
+
+def frame-chunk-pipe-classify : evidence {classify chunkPipeReq ≡ classify (readSlice chunkPipeReq) : Classified} := refl
+
+def frame-chunk-pipe-scan : evidence {scan chunkPipeReq ≡ scan (readSlice chunkPipeReq) : HSt} := refl
+
+def frame-chunk-pipe-crlf : evidence {crlfEnd chunkPipeReq ≡ crlfEnd (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-method : evidence {methodCode chunkPipeReq ≡ methodCode (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-te : evidence {teCode chunkPipeReq ≡ teCode (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-framed : evidence {framedEnd chunkPipeReq ≡ framedEnd (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-take : evidence {streamTake chunkPipeReq ≡ streamTake (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-body : evidence {bodyView chunkPipeReq ≡ bodyView (readSlice chunkPipeReq) : Slice} := refl
+
+def frame-chunk-open-stable : evidence {frameStable chunkOpen ≡ false : Bool} := refl
+
+def frame-chunk-open-end : evidence {frameEnd chunkOpen ≡ sliceLen chunkOpen : U64} := refl
+
+def frame-open-stable : evidence {frameStable openHead ≡ false : Bool} := refl
+
+def frame-open-end : evidence {frameEnd openHead ≡ sliceLen openHead : U64} := refl
+
+def frame-bare-status : evidence {statusOf bareLf ≡ status-malformed : Status} := refl
+
+def frame-bare-stable : evidence {frameStable bareLf ≡ false : Bool} := refl
+
+def frame-bare-end : evidence {frameEnd bareLf ≡ sliceLen bareLf : U64} := refl
+
+def frame-bare-more-stable : evidence {frameStable bareMore ≡ false : Bool} := refl
+
+def frame-bare-more-end : evidence {frameEnd bareMore ≡ sliceLen bareMore : U64} := refl
+
+def frame-stream-stable : evidence {frameStable streamOpen ≡ false : Bool} := refl
+
+def frame-stream-end : evidence {frameEnd streamOpen ≡ sliceLen streamOpen : U64} := refl
+
+def frame-stream-byte-stable : evidence {frameStable streamByte ≡ false : Bool} := refl
+
+def frame-stream-byte-end : evidence {frameEnd streamByte ≡ sliceLen streamByte : U64} := refl
+
+def frame-at-zero : evidence {frameEndAt (toU64 0) (toU64 0) (toU64 0) (toU64 0) pipeGet ≡ frameEnd pipeGet : U64} := refl
+
+def frame-at-cursor : evidence {frameEndAt (toU64 0) (toU64 1) (toU64 0) (toU64 0) pipeGet ≡ sliceLen pipeGet : U64} := refl
+
+def frame-at-post : evidence {frameEndAt (headerEnd postLone) (toU64 0) (toU64 1) (toU64 4) postPipe ≡ frameEnd postPipe : U64} := refl
+
+def frame-at-wrong-cl : evidence {frameEndAt (headerEnd postPipe) (toU64 0) (toU64 1) (toU64 0) postPipe ≡ sliceLen postPipe : U64} := refl
+
+def frame-at-short : evidence {frameEndAt (headerEnd postPart) (toU64 0) (toU64 1) (toU64 4) postPart ≡ sliceLen postPart : U64} := refl
 

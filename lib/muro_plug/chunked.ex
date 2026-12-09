@@ -8,7 +8,8 @@ defmodule MuroPlug.Chunked do
 
   The book validates chunk framing for a body it buffers (chunkScan)
   and owes 400 or 413 itself. A body the book hands to the host to
-  stream (a chunk tail past 16384 bytes) is decoded here as it is read
+  stream (a chunk tail past the buffered body limit, 16384 by
+  default) is decoded here as it is read
   from the socket. Everything is a binary; decoded data is iodata of
   binaries, never a list of octets.
   """

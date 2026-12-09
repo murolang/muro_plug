@@ -1,5 +1,5 @@
 defmodule MuroPlug.H2InlineTest do
-  # muro 0.26.3 writes `@compile {:inline, ...}` on the word helpers,
+  # muro 0.27.8 writes `@compile {:inline, ...}` on the word helpers,
   # and `Mix.Tasks.Compile.MuroInline` still recompiles each book with
   # the module-wide Erlang inliner (`:inline`, `{:inline_size, 100}`).
   # This checks the beams that mix wrote.

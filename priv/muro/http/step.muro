@@ -1,11 +1,13 @@
 -- Write slice of one HTTP/1.1 connection.
 --
--- c/step.c is still the step the production host calls. This book
+-- The default production step is c/step_book.c over the generated
+-- slice of this book. c/step.c is the handwritten reference step,
+-- linked only by the -ref servers and the -ref tests. This book
 -- decides one read, the protocol write, the handler write, and the
 -- idle tick. It does not call the kernel or the clock. It does not
 -- render bytes. The handler, the admit wall, and host_copy_response
 -- stay in C. c/step_book.c owns the buffers and calls this step.
--- It is not linked into the production host. `--backend c` emits
+-- `--backend c` emits
 -- c/generated/step_slice.c with c_prefix http_step_.
 -- c/test_step_slice feeds the same fact and the same buffer to
 -- http_step_stepFact and to muro_http_step, and compares that host
@@ -22,8 +24,10 @@
 --
 -- Book phase 0 is reading. Book phase 1 owes a protocol span and
 -- closes when that span finishes: 400, 413, 414, 417, 431, 501. A
--- request line with no LF in the first 16384 bytes is 414. A header
--- block past 16384 whose request line fit is 431. Book phase 3 owes
+-- request line with no LF in the first headerLimit bytes is 414 when that
+-- window contains a SP. With no SP, tchar bytes are 501 and any
+-- other byte is 400. A header block past headerLimit whose request line
+-- fit is 431. Book phase 3 owes
 -- the handler span for a finished request the policy accepts. keep 0
 -- returns to book phase 4 (idle) when that span finishes, and bytes
 -- past the request are classified in that same step. A leftover that
@@ -134,6 +138,7 @@
 -- GET-then-GET pipelined idle (pipeTail is idle). The non-zero fact
 -- values are the te-of- / sawCL-of- / cl-of- theorems on classify.
 -- Each one is an equation mix muro.check reduces.
+import "limits.muro"
 import "request.muro"
 
 unboxed data St : Type where
@@ -284,7 +289,7 @@ def expectIs : run Π (+ s : Slice) → Π (+ n : U64) → Bool :=
   λ (+ s : Slice) → λ (+ n : U64) → u64eq (expectCode s) n
 
 -- A body the host will stream: headers are done, the buffered body
--- is short, and Content-Length is past 16384. The step is the
+-- is short, and Content-Length is past bodyLimit. The step is the
 -- handler reply at the request keep. The adapter sets hclose when
 -- that body stays open and the response pull does not own it.
 -- A complete body is not short, so it is not streamed.
@@ -364,8 +369,10 @@ def expectIsHs : run Π (+ hs : HSt) → Π (+ n : U64) → Bool :=
 def streamedHs : run Π (+ hs : HSt) → Π (+ s : Slice) → Bool :=
   λ (+ hs : HSt) → λ (+ s : Slice) → and (bodyShortSt hs s) (gt16384 (contentLengthSt hs))
 
-def chunkPolHs : run Π (+ ck : Ck) → Π (+ hs : HSt) → Π (+ s : Slice) → Π (+ max : U64) → U64 :=
-  λ (+ ck : Ck) → λ (+ hs : HSt) → λ (+ s : Slice) → λ (+ max : U64) →
+-- chunkPol on the scan the step already ran. v11 is ver11 of the
+-- buffer, bound once by the caller.
+def chunkPolHs : run Π (+ ck : Ck) → Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ max : U64) → U64 :=
+  λ (+ ck : Ck) → λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ max : U64) →
     match ck motive (λ _ → U64)
       | ck ph _acc _rem _total _fl _at =>
           (match (u64eq ph (toU64 9)) motive (λ _ → U64)
@@ -374,22 +381,25 @@ def chunkPolHs : run Π (+ ck : Ck) → Π (+ hs : HSt) → Π (+ s : Slice) →
                 (match (chunkOver ck max) motive (λ _ → U64)
                   | true => toU64 413
                   | false =>
-                      (match (and (ver11 s) (expectIsHs hs (toU64 2))) motive (λ _ → U64)
+                      (match (and v11 (expectIsHs hs (toU64 2))) motive (λ _ → U64)
                         | true => toU64 417
                         | false => toU64 0)))
 
-def policyHs : run Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slice) → Π (+ max : U64) → U64 :=
-  λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ s : Slice) → λ (+ max : U64) →
-    match (methodUnimpl s) motive (λ _ → U64)
+-- policy on the scan the step already ran. m is methodCode and v11
+-- is ver11 of the same buffer. The caller binds both once, so the
+-- request line is not walked again here.
+def policyHs : run Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slice) → Π (+ max : U64) → U64 :=
+  λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ s : Slice) → λ (+ max : U64) →
+    match (u64eq m (toU64 1)) motive (λ _ → U64)
       | true => toU64 501
       | false =>
           (match (chunkedHs hs) motive (λ _ → U64)
-            | true => chunkPolHs (chunkScanAt hend s) hs s max
+            | true => chunkPolHs (chunkScanAt hend s) v11 hs max
             | false =>
                 (match (tooLongHs hs max) motive (λ _ → U64)
                   | true => toU64 413
                   | false =>
-                      (match (and (ver11 s) (expectIsHs hs (toU64 2))) motive (λ _ → U64)
+                      (match (and v11 (expectIsHs hs (toU64 2))) motive (λ _ → U64)
                         | true => toU64 417
                         | false => toU64 0)))
 
@@ -402,9 +412,9 @@ def reqCompleteHs : run Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slic
             | true => false
             | false => true)
 
-def wantContHs : run Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slice) → Bool :=
-  λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ s : Slice) →
-    match (ver11 s) motive (λ _ → Bool)
+def wantContHs : run Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slice) → Bool :=
+  λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ s : Slice) →
+    match v11 motive (λ _ → Bool)
       | true =>
           (match (expectIsHs hs (toU64 1)) motive (λ _ → Bool)
             | true =>
@@ -491,28 +501,45 @@ def parkRead : run Π (+ sent : U64) → Π (+ now : U64) → Π (+ dl : U64) �
 def isPol : run Π (+ n : U64) → Π (+ c : U64) → Bool :=
   λ (+ n : U64) → λ (+ c : U64) → u64eq n c
 
--- 1 when the first 16384 bytes hold no LF. limit_which in c/step.c
--- returns 414 for that line and 431 once a line fits.
-def capLfStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
-  λ (b : U8) → λ (+ acc : U64) →
-    match (u64eq acc (toU64 0)) motive (λ _ → U64)
-      | true =>
-          (match (u8eq b (toU8 10)) motive (λ _ → U64)
-            | true => toU64 1
-            | false => toU64 0)
-      | false => acc
+-- One pass over the first headerLimit bytes. Bit 1 is LF, bit 2 is SP,
+-- bit 4 is a byte that is not SP and not tchar. limit_which in
+-- c/step.c uses the same precedence: LF means the request line fit
+-- (431), otherwise SP is 414, otherwise a non-tchar is 400,
+-- otherwise 501. 414 is only for the request-target. LF anywhere
+-- in the window is 431 even when a SP or a bad byte is also there.
+def capStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (u8eq b (toU8 10)) motive (λ _ → U64)
+      | true => withBit acc (toU64 1)
+      | false =>
+          (match (u8eq b (toU8 32)) motive (λ _ → U64)
+            | true => withBit acc (toU64 2)
+            | false =>
+                (match (isTchar b) motive (λ _ → U64)
+                  | true => acc
+                  | false => withBit acc (toU64 4)))
 
-def capHit : run Π (+ s : Slice) → U64 :=
+def capScan : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
     sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capLfStep b acc)
-      (slice s (toU64 0) (toU64 16384))
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capStep b acc)
+      (slice s (toU64 0) headerLimit)
 
+def capOf : run Π (+ bits : U64) → U64 :=
+  λ (+ bits : U64) →
+    match (has bits (toU64 1)) motive (λ _ → U64)
+      | true => toU64 431
+      | false =>
+          (match (has bits (toU64 2)) motive (λ _ → U64)
+            | true => toU64 414
+            | false =>
+                (match (has bits (toU64 4)) motive (λ _ → U64)
+                  | true => toU64 400
+                  | false => toU64 501))
+
+-- capOf sees the scan once. A second call would walk the window again.
 def capCode : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
-    match (u64eq (capHit s) (toU64 0)) motive (λ _ → U64)
-      | true => toU64 414
-      | false => toU64 431
+  λ (+ s : Slice) → capOf (capScan s)
 
 def replyKeep : run Π (k : Keep) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (k : Keep) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
@@ -543,56 +570,190 @@ def finOk : run Π (+ code : U64) → Π (+ hend : U64) → Π (+ te : U64) → 
       | true => reply (toU64 1) hend te sawCL cl
       | false => owe code hend te sawCL cl
 
--- sent 1 means the 100 was already written. A second short body
--- reads again. sent 0 and wantCont parks the interim. A peer close
--- does not park it: fin is 1, and the status is the final one.
-def onStatus : run Π (+ st : Status) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ st : Status) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
-    match st motive (λ _ → Out)
-      | status-ok =>
-          (match (u64eq fin (toU64 1)) motive (λ _ → Out)
-            | true => finOk (policyHs hs hend s max) hend te sawCL cl
-            | false =>
-                (match (isPol (policyHs hs hend s max) (toU64 0)) motive (λ _ → Out)
-                  | true =>
-                      (match (and (u64eq sent (toU64 0)) (wantContHs hs hend s)) motive (λ _ → Out)
-                        | true => contAt now dl idle hend te sawCL cl
-                        | false => replyKeep (keepOfSt hs s) hend te sawCL cl)
-                  | false => usePol (policyHs hs hend s max) (toU64 0) now dl idle hend te sawCL cl))
-      | status-malformed =>
-          (match (headersDoneAt hend s) motive (λ _ → Out)
+-- The views every read arm needs, bound once per buffer and passed
+-- down as arguments. he is headerEnd s (one CRLF fold over the
+-- buffer). m is methodCode s. v11 is ver11 s. v10 is versionTok s
+-- equal to HTTP/1.0 (hostBadSt and keepDefault). Each is the same
+-- pure call the request book makes at those sites, so every arm
+-- below computes what statusOfAt, policy, wantCont, and keepOfSt
+-- compute. Only the number of walks over the buffer changes.
+
+-- headerEndFrom with headerEnd s passed in as he.
+def headerEndFromHe : run Π (+ he : U64) → Π (+ s : Slice) → Π (+ cur : U64) → U64 :=
+  λ (+ he : U64) → λ (+ s : Slice) → λ (+ cur : U64) →
+    match (and (tagged cur) (not (u64lt (sliceLen s) (cursorDone cur)))) motive (λ _ → U64)
+      | true => headerEndRel (slice s (back3 (cursorDone cur)) (subi (sliceLen s) (back3 (cursorDone cur)))) (back3 (cursorDone cur)) (sliceLen s)
+      | false => he
+
+-- rememberFrom with headerEnd s passed in as he.
+def rememberHe : run Π (+ he : U64) → Π (+ hend : U64) → Π (+ cur : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ he : U64) → λ (+ hend : U64) → λ (+ cur : U64) → λ (+ s : Slice) →
+    match (endKnown hend s) motive (λ _ → U64)
+      | true => hend
+      | false => storedEnd (headerEndFromHe he s cur) s
+
+-- headersDoneAt and headerEndAt with headerEnd s passed in as he.
+def headersDoneHe : run Π (+ he : U64) → Π (+ hend : U64) → Π (+ s : Slice) → Bool :=
+  λ (+ he : U64) → λ (+ hend : U64) → λ (+ s : Slice) →
+    match (endKnown hend s) motive (λ _ → Bool)
+      | true => true
+      | false => not (u64eq he (addi (sliceLen s) (toU64 1)))
+
+def headerEndHe : run Π (+ he : U64) → Π (+ hend : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ he : U64) → λ (+ hend : U64) → λ (+ s : Slice) →
+    match (endKnown hend s) motive (λ _ → U64)
+      | true => hend
+      | false => he
+
+-- headOk with headerEnd s passed in as he.
+def headOkHe : run Π (+ he : U64) → Π (+ s : Slice) → Bool :=
+  λ (+ he : U64) → λ (+ s : Slice) →
+    match (not (u64eq he (addi (sliceLen s) (toU64 1)))) motive (λ _ → Bool)
+      | true => not (has (hdFinish (hdScan (slice s (toU64 0) he))) (toU64 8))
+      | false => true
+
+-- hostBadSt and keepOfSt with the HTTP/1.0 test passed in as v10.
+def hostBadV10 : run Π (+ v10 : Bool) → Π (+ st : HSt) → Bool :=
+  λ (+ v10 : Bool) → λ (+ st : HSt) →
+    match v10 motive (λ _ → Bool)
+      | true => u64eq (hostCountSt st) (toU64 2)
+      | false => not (u64eq (hostCountSt st) (toU64 1))
+
+def keepV10 : run Π (+ v10 : Bool) → Π (+ st : HSt) → Keep :=
+  λ (+ v10 : Bool) → λ (+ st : HSt) →
+    match (has (scanFl st) (toU64 64)) motive (λ _ → Keep)
+      | true =>
+          (match (has (scanFl st) (toU64 16)) motive (λ _ → Keep)
+            | true => keep-yes
+            | false => keep-no)
+      | false =>
+          (match v10 motive (λ _ → Keep)
+            | true => keep-no
+            | false => keep-yes)
+
+-- statusOfAt from request.muro, arm for arm, with he, m, and v10
+-- passed in. status-he-* below check it against statusOfAt.
+def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
+  λ (+ he : U64) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
+    match (has (scanFl st) (toU64 8192)) motive (λ _ → Status)
+      | true => status-malformed
+      | false =>
+          (match (headersDoneHe he hend s) motive (λ _ → Status)
             | true =>
-                (match (gt16384 (headerEndAt hend s)) motive (λ _ → Out)
+                (match (u64lt headerLimit (headerEndHe he hend s)) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false =>
+                      (match (lineOk s) motive (λ _ → Status)
+                        | true =>
+                            (match (and (headersOkSt st) (headOkHe he s)) motive (λ _ → Status)
+                              | true =>
+                                  (match (or (u64eq m (toU64 2)) (or (teBadSt st) (hostBadV10 v10 st))) motive (λ _ → Status)
+                                    | true => status-malformed
+                                    | false =>
+                                        (match (teUnkSt st) motive (λ _ → Status)
+                                          | true => status-unimplemented
+                                          | false =>
+                                              (match (teChunkSt st) motive (λ _ → Status)
+                                                | true => chunkStatusAt hend s
+                                                | false =>
+                                                    (match (streamLenAt hend st s) motive (λ _ → Status)
+                                                      | true => status-ok
+                                                      | false =>
+                                                          (match (bodyShortAt hend st s) motive (λ _ → Status)
+                                                            | true => status-need-more
+                                                            | false => status-ok)))))
+                              | false => status-malformed)
+                        | false => status-malformed))
+            | false =>
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false => status-need-more))
+
+-- A finished request (status-ok). pol is policyHs, bound once.
+-- sent 1 means the 100 was already written. sent 0 and wantCont
+-- parks the interim. A peer close does not park it: fin is 1, and
+-- the status is the final one.
+def onOk : run Π (+ pol : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ pol : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    match (u64eq fin (toU64 1)) motive (λ _ → Out)
+      | true => finOk pol hend te sawCL cl
+      | false =>
+          (match (isPol pol (toU64 0)) motive (λ _ → Out)
+            | true =>
+                (match (and (u64eq sent (toU64 0)) (wantContHs v11 hs hend s)) motive (λ _ → Out)
+                  | true => contAt now dl idle hend te sawCL cl
+                  | false => replyKeep (keepV10 v10 hs) hend te sawCL cl)
+            | false => usePol pol (toU64 0) now dl idle hend te sawCL cl)
+
+-- Headers done, body still short (status-need-more). pol is
+-- policyHs, bound once.
+def onShort : run Π (+ pol : U64) → Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ pol : U64) → λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    match (isPol pol (toU64 0)) motive (λ _ → Out)
+      | true =>
+          (match (and (u64eq sent (toU64 0)) (wantContHs v11 hs hend s)) motive (λ _ → Out)
+            | true => contAt now dl idle hend te sawCL cl
+            | false => parkRead sent now dl idle hend te sawCL cl)
+      | false => usePol pol (toU64 1) now dl idle hend te sawCL cl
+
+def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ st : Status) → λ (+ he : U64) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    match st motive (λ _ → Out)
+      | status-ok => onOk (policyHs m v11 hs hend s max) v11 v10 hs hend te sawCL cl fin sent s now dl idle
+      | status-malformed =>
+          (match (headersDoneHe he hend s) motive (λ _ → Out)
+            | true =>
+                (match (u64lt headerLimit (headerEndHe he hend s)) motive (λ _ → Out)
                   | true => owe (capCode s) hend te sawCL cl
                   | false => owe (toU64 400) hend te sawCL cl)
             | false =>
-                (match (gt16384 (sliceLen s)) motive (λ _ → Out)
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Out)
                   | true => owe (capCode s) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
                   | false => owe (toU64 400) (toU64 0) (toU64 0) (toU64 0) (toU64 0)))
       | status-need-more =>
           (match (u64eq fin (toU64 1)) motive (λ _ → Out)
             | true => owe (toU64 400) hend te sawCL cl
             | false =>
-                (match (headersDoneAt hend s) motive (λ _ → Out)
-                  | true =>
-                      (match (isPol (policyHs hs hend s max) (toU64 0)) motive (λ _ → Out)
-                        | true =>
-                            (match (and (u64eq sent (toU64 0)) (wantContHs hs hend s)) motive (λ _ → Out)
-                              | true => contAt now dl idle hend te sawCL cl
-                              | false => parkRead sent now dl idle hend te sawCL cl)
-                        | false => usePol (policyHs hs hend s max) (toU64 1) now dl idle hend te sawCL cl)
+                (match (headersDoneHe he hend s) motive (λ _ → Out)
+                  | true => onShort (policyHs m v11 hs hend s max) v11 hs hend te sawCL cl sent s now dl idle
                   -- Headers are still open, so hend stays 0. The cursor is the
                   -- scan just run: te and sawCL tagged, cl the accumulator.
                   | false => parkRead sent now dl idle (toU64 0) (packCur hs (sliceLen s)) (packFl hs) (scanCL hs)))
       | status-unimplemented => owe (toU64 501) hend te sawCL cl
 
-def onBufScan : run Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
-    onStatus (statusOfAt hend hs s) hs hend (teWhen hend hs s) (sawCLWhen hend hs s) (clWhen hend hs s) fin sent s max now dl idle
+def onBufScan : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ he : U64) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    onStatus (statusHe he m v10 hend hs s) he m v11 v10 hs hend (teWhen hend hs s) (sawCLWhen hend hs s) (clWhen hend hs s) fin sent s max now dl idle
+
+def onBufHe : run Π (+ he : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
+  λ (+ he : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    onBufScan he (methodCode s) (ver11 s) (spanEq (versionTok s) b"HTTP/1.0") (scanFor hend te sawCL cl s) (rememberHe he hend te s) fin sent s max now dl idle
+
+-- Every Out the read arms build has wake 0 or arm now dl idle.
+-- onBufV runs them on the mark clock (now 1, dl 0, idle 0), where
+-- arm is 1, so onBufV is a function of the bytes, fin, sent, max,
+-- and the four stored words, and never of the clock. stamp puts
+-- the adapter clock back: wake 0 stays 0 and wake 1 is
+-- arm now dl idle. c/step_slice_memo.c remembers onBufV.
+def wakeAt : run Π (+ wake : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → U64 :=
+  λ (+ wake : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    match (u64eq wake (toU64 0)) motive (λ _ → U64)
+      | true => toU64 0
+      | false => arm now dl idle
+
+def stamp : run Π (+ o : Out) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ o : Out) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    match o motive (λ _ → Out)
+      | out ph cd cs sn rm wm sp cv lf wk kp hd tw sw c =>
+          out ph cd cs sn rm wm sp cv lf (wakeAt wk now dl idle) kp hd tw sw c
+
+def onBufV : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
+  λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    onBufHe (headerEnd s) fin sent s max (toU64 1) (toU64 0) (toU64 0) hend te sawCL cl
 
 def onBuf : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufScan (scanFor hend te sawCL cl s) (rememberFrom hend te s) fin sent s max now dl idle
+    stamp (onBufV fin sent s max hend te sawCL cl) now dl idle
 
 def baseOf : run Π (+ left : U64) → Π (+ owed : U64) → U64 :=
   λ (+ left : U64) → λ (+ owed : U64) →
@@ -711,11 +872,14 @@ def idleFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) �
 
 -- Phase 6 or 8: the 100 is still the span. A full wrote classifies
 -- the buffer. Phase 8 carries the peer close into that classification.
--- A tick drops the interim and closes. A hard write failure parks
--- the same span again. Bytes keep the interim, and its read timer,
--- when the adapter has not already cleared it. A peer close keeps
--- the interim too, but the image is then a write, so the timer is
--- off and the wake is 0.
+-- A tick drops the interim and closes. A hard write failure in
+-- phase 6 parks the same span again: the image is still the read.
+-- In phase 8 the image is a write, and a failed write closes it, so
+-- the book closes too (quiet), the same as a failed response write.
+-- Holding the interim there would hand a span out of a closed step.
+-- Bytes keep the interim, and its read timer, when the adapter has
+-- not already cleared it. A peer close keeps the interim too, but
+-- the image is then a write, so the timer is off and the wake is 0.
 def contFact : run Π (+ phase : U64) → Π (+ left : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
   λ (+ phase : U64) → λ (+ left : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
     match (u64eq fact factWrote) motive (λ _ → Out)
@@ -728,7 +892,10 @@ def contFact : run Π (+ phase : U64) → Π (+ left : U64) → Π (+ hend : U64
                   | false => onBuf (toU64 0) (toU64 1) buf max now dl idle hend te sawCL cl))
       | false =>
           (match (u64eq fact factFailed) motive (λ _ → Out)
-            | true => contHold phase left now dl idle hend te sawCL cl
+            | true =>
+                (match (u64eq phase (toU64 8)) motive (λ _ → Out)
+                  | true => quiet (toU64 0)
+                  | false => contHold phase left now dl idle hend te sawCL cl)
             | false =>
                 (match (u64eq fact factNow) motive (λ _ → Out)
                   | true => quiet (toU64 0)
@@ -1333,6 +1500,10 @@ def cont-peer-wake : evidence {stepFact (take sawCont) factPeer contBuf max10 (t
 
 def cont-arm : evidence {stepFact readSt factBytes contBuf max10 (toU64 0) (toU64 0) (toU64 1000) (toU64 0) (toU64 60000) ≡ contAt (toU64 1000) (toU64 0) (toU64 60000) (headerEnd contBuf) (toU64 0) (toU64 1) (toU64 4) : Out} := refl
 
+-- A hard write failure on the interim after the peer closed: the
+-- image is a write, so the step closes and hands out no span.
+def cont-peer-fail : evidence {step0 (take (step0 (take sawCont) factPeer contBuf max10 (toU64 0) (toU64 0))) factFailed contBuf max10 (toU64 0) (toU64 0) ≡ quiet (toU64 0) : Out} := refl
+
 def cont-peer-done : evidence {step0 (take (step0 (take sawCont) factPeer contBuf max10 (toU64 0) (toU64 0))) factWrote contBuf max10 (toU64 1) (toU64 1) ≡ owe (toU64 400) (headerEnd contBuf) (toU64 0) (toU64 1) (toU64 4) : Out} := refl
 
 def cont-body : evidence {step0 contSent factBytes contFull max10 (toU64 0) (toU64 0) ≡ reply (toU64 0) (headerEnd contBuf) (toU64 0) (toU64 1) (toU64 4) : Out} := refl
@@ -1595,16 +1766,16 @@ def sawCapLine : run Out :=
 def sawCapHdr : run Out :=
   step0 readSt factBytes capHdr maxBig (toU64 0) (toU64 0)
 
-def cap-line-414 : evidence {sawCapLine ≡ owe (toU64 414) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+def cap-line-501 : evidence {sawCapLine ≡ owe (toU64 501) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
 def cap-hdr-431 : evidence {sawCapHdr ≡ owe (toU64 431) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
 def capLineShort : run Out :=
   step0 (take sawCapLine) factWrote capLine maxBig (toU64 1) (toU64 4)
 
-def cap-line-short : evidence {capLineShort ≡ still (toU64 1) (toU64 414) (toU64 3) (toU64 1) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+def cap-line-short : evidence {capLineShort ≡ still (toU64 1) (toU64 501) (toU64 3) (toU64 1) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
-def cap-line-done : evidence {step0 (take capLineShort) factWrote capLine maxBig (toU64 3) (toU64 0) ≡ quiet (toU64 414) : Out} := refl
+def cap-line-done : evidence {step0 (take capLineShort) factWrote capLine maxBig (toU64 3) (toU64 0) ≡ quiet (toU64 501) : Out} := refl
 
 def cap-hdr-done : evidence {step0 (take sawCapHdr) factWrote capHdr maxBig (toU64 5) (toU64 5) ≡ quiet (toU64 431) : Out} := refl
 
@@ -1645,9 +1816,9 @@ def after-close-accept : evidence {step0 closedClose factAccepted b"" max10 (toU
 
 def idle-accept : evidence {stepFact idleSt factAccepted b"" max10 (toU64 0) (toU64 0) (toU64 1000) (toU64 424242) (toU64 60000) ≡ moreAt (toU64 1000) (toU64 0) (toU64 60000) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
--- headersDone, and the header block ends past 16384. The request
+-- headersDone, and the header block ends past headerLimit. The request
 -- line fits, so capCode is 431. capHdr is the other arm: the header
--- block is not closed, and the slice itself is past 16384.
+-- block is not closed, and the slice itself is past headerLimit.
 def capHdrDone : run Slice :=
   b"GET / HTTP/1.1\r\nHost: h\r\nX-Pad: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\r\n\r\n"
 
@@ -1656,7 +1827,7 @@ def sawHdrDone : run Out :=
 
 def headers-done-431 : evidence {headersDone capHdrDone ≡ true : Bool} := refl
 
-def headers-end-431 : evidence {gt16384 (headerEnd capHdrDone) ≡ true : Bool} := refl
+def headers-end-431 : evidence {u64lt headerLimit (headerEnd capHdrDone) ≡ true : Bool} := refl
 
 def cap-hdr-done-431 : evidence {sawHdrDone ≡ owe (toU64 431) (headerEnd capHdrDone) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
@@ -1750,3 +1921,178 @@ def dripCr2 : run Out :=
 def drip-resume : evidence {drip2 ≡ dripOnce : Out} := refl
 
 def drip-split : evidence {dripCr2 ≡ dripOnce : Out} := refl
+
+-- statusHe is statusOfAt with headerEnd, methodCode, and the HTTP/1.0
+-- test bound by the caller. Each pair below is the unknown end (0)
+-- and the remembered end, on the same buffer, against statusOfAt.
+
+def status-he-get : evidence {statusHe (headerEnd getBuf) (methodCode getBuf) (spanEq (versionTok getBuf) b"HTTP/1.0") (toU64 0) (scan getBuf) getBuf ≡ statusOfAt (toU64 0) (scan getBuf) getBuf : Status} := refl
+
+def status-he-get-at : evidence {statusHe (headerEnd getBuf) (methodCode getBuf) (spanEq (versionTok getBuf) b"HTTP/1.0") (rememberEnd (toU64 0) getBuf) (scan getBuf) getBuf ≡ statusOfAt (rememberEnd (toU64 0) getBuf) (scan getBuf) getBuf : Status} := refl
+
+def status-he-line : evidence {statusHe (headerEnd lineBuf) (methodCode lineBuf) (spanEq (versionTok lineBuf) b"HTTP/1.0") (toU64 0) (scan lineBuf) lineBuf ≡ statusOfAt (toU64 0) (scan lineBuf) lineBuf : Status} := refl
+
+def status-he-line-at : evidence {statusHe (headerEnd lineBuf) (methodCode lineBuf) (spanEq (versionTok lineBuf) b"HTTP/1.0") (rememberEnd (toU64 0) lineBuf) (scan lineBuf) lineBuf ≡ statusOfAt (rememberEnd (toU64 0) lineBuf) (scan lineBuf) lineBuf : Status} := refl
+
+def status-he-hdr : evidence {statusHe (headerEnd hdrBuf) (methodCode hdrBuf) (spanEq (versionTok hdrBuf) b"HTTP/1.0") (toU64 0) (scan hdrBuf) hdrBuf ≡ statusOfAt (toU64 0) (scan hdrBuf) hdrBuf : Status} := refl
+
+def status-he-hdr-at : evidence {statusHe (headerEnd hdrBuf) (methodCode hdrBuf) (spanEq (versionTok hdrBuf) b"HTTP/1.0") (rememberEnd (toU64 0) hdrBuf) (scan hdrBuf) hdrBuf ≡ statusOfAt (rememberEnd (toU64 0) hdrBuf) (scan hdrBuf) hdrBuf : Status} := refl
+
+def status-he-post-short : evidence {statusHe (headerEnd postShort) (methodCode postShort) (spanEq (versionTok postShort) b"HTTP/1.0") (toU64 0) (scan postShort) postShort ≡ statusOfAt (toU64 0) (scan postShort) postShort : Status} := refl
+
+def status-he-post-short-at : evidence {statusHe (headerEnd postShort) (methodCode postShort) (spanEq (versionTok postShort) b"HTTP/1.0") (rememberEnd (toU64 0) postShort) (scan postShort) postShort ≡ statusOfAt (rememberEnd (toU64 0) postShort) (scan postShort) postShort : Status} := refl
+
+def status-he-post-body : evidence {statusHe (headerEnd postBody) (methodCode postBody) (spanEq (versionTok postBody) b"HTTP/1.0") (toU64 0) (scan postBody) postBody ≡ statusOfAt (toU64 0) (scan postBody) postBody : Status} := refl
+
+def status-he-post-body-at : evidence {statusHe (headerEnd postBody) (methodCode postBody) (spanEq (versionTok postBody) b"HTTP/1.0") (rememberEnd (toU64 0) postBody) (scan postBody) postBody ≡ statusOfAt (rememberEnd (toU64 0) postBody) (scan postBody) postBody : Status} := refl
+
+def status-he-too-big : evidence {statusHe (headerEnd tooBig) (methodCode tooBig) (spanEq (versionTok tooBig) b"HTTP/1.0") (toU64 0) (scan tooBig) tooBig ≡ statusOfAt (toU64 0) (scan tooBig) tooBig : Status} := refl
+
+def status-he-too-big-at : evidence {statusHe (headerEnd tooBig) (methodCode tooBig) (spanEq (versionTok tooBig) b"HTTP/1.0") (rememberEnd (toU64 0) tooBig) (scan tooBig) tooBig ≡ statusOfAt (rememberEnd (toU64 0) tooBig) (scan tooBig) tooBig : Status} := refl
+
+def status-he-expect : evidence {statusHe (headerEnd expectBuf) (methodCode expectBuf) (spanEq (versionTok expectBuf) b"HTTP/1.0") (toU64 0) (scan expectBuf) expectBuf ≡ statusOfAt (toU64 0) (scan expectBuf) expectBuf : Status} := refl
+
+def status-he-expect-at : evidence {statusHe (headerEnd expectBuf) (methodCode expectBuf) (spanEq (versionTok expectBuf) b"HTTP/1.0") (rememberEnd (toU64 0) expectBuf) (scan expectBuf) expectBuf ≡ statusOfAt (rememberEnd (toU64 0) expectBuf) (scan expectBuf) expectBuf : Status} := refl
+
+def status-he-trace : evidence {statusHe (headerEnd traceBuf) (methodCode traceBuf) (spanEq (versionTok traceBuf) b"HTTP/1.0") (toU64 0) (scan traceBuf) traceBuf ≡ statusOfAt (toU64 0) (scan traceBuf) traceBuf : Status} := refl
+
+def status-he-trace-at : evidence {statusHe (headerEnd traceBuf) (methodCode traceBuf) (spanEq (versionTok traceBuf) b"HTTP/1.0") (rememberEnd (toU64 0) traceBuf) (scan traceBuf) traceBuf ≡ statusOfAt (rememberEnd (toU64 0) traceBuf) (scan traceBuf) traceBuf : Status} := refl
+
+def status-he-gzip : evidence {statusHe (headerEnd gzipBuf) (methodCode gzipBuf) (spanEq (versionTok gzipBuf) b"HTTP/1.0") (toU64 0) (scan gzipBuf) gzipBuf ≡ statusOfAt (toU64 0) (scan gzipBuf) gzipBuf : Status} := refl
+
+def status-he-gzip-at : evidence {statusHe (headerEnd gzipBuf) (methodCode gzipBuf) (spanEq (versionTok gzipBuf) b"HTTP/1.0") (rememberEnd (toU64 0) gzipBuf) (scan gzipBuf) gzipBuf ≡ statusOfAt (rememberEnd (toU64 0) gzipBuf) (scan gzipBuf) gzipBuf : Status} := refl
+
+def status-he-bad : evidence {statusHe (headerEnd badBuf) (methodCode badBuf) (spanEq (versionTok badBuf) b"HTTP/1.0") (toU64 0) (scan badBuf) badBuf ≡ statusOfAt (toU64 0) (scan badBuf) badBuf : Status} := refl
+
+def status-he-bad-at : evidence {statusHe (headerEnd badBuf) (methodCode badBuf) (spanEq (versionTok badBuf) b"HTTP/1.0") (rememberEnd (toU64 0) badBuf) (scan badBuf) badBuf ≡ statusOfAt (rememberEnd (toU64 0) badBuf) (scan badBuf) badBuf : Status} := refl
+
+def status-he-no-host : evidence {statusHe (headerEnd noHost) (methodCode noHost) (spanEq (versionTok noHost) b"HTTP/1.0") (toU64 0) (scan noHost) noHost ≡ statusOfAt (toU64 0) (scan noHost) noHost : Status} := refl
+
+def status-he-no-host-at : evidence {statusHe (headerEnd noHost) (methodCode noHost) (spanEq (versionTok noHost) b"HTTP/1.0") (rememberEnd (toU64 0) noHost) (scan noHost) noHost ≡ statusOfAt (rememberEnd (toU64 0) noHost) (scan noHost) noHost : Status} := refl
+
+def status-he-chunk : evidence {statusHe (headerEnd chunkBuf) (methodCode chunkBuf) (spanEq (versionTok chunkBuf) b"HTTP/1.0") (toU64 0) (scan chunkBuf) chunkBuf ≡ statusOfAt (toU64 0) (scan chunkBuf) chunkBuf : Status} := refl
+
+def status-he-chunk-at : evidence {statusHe (headerEnd chunkBuf) (methodCode chunkBuf) (spanEq (versionTok chunkBuf) b"HTTP/1.0") (rememberEnd (toU64 0) chunkBuf) (scan chunkBuf) chunkBuf ≡ statusOfAt (rememberEnd (toU64 0) chunkBuf) (scan chunkBuf) chunkBuf : Status} := refl
+
+def status-he-chunk-bad : evidence {statusHe (headerEnd chunkBad) (methodCode chunkBad) (spanEq (versionTok chunkBad) b"HTTP/1.0") (toU64 0) (scan chunkBad) chunkBad ≡ statusOfAt (toU64 0) (scan chunkBad) chunkBad : Status} := refl
+
+def status-he-chunk-bad-at : evidence {statusHe (headerEnd chunkBad) (methodCode chunkBad) (spanEq (versionTok chunkBad) b"HTTP/1.0") (rememberEnd (toU64 0) chunkBad) (scan chunkBad) chunkBad ≡ statusOfAt (rememberEnd (toU64 0) chunkBad) (scan chunkBad) chunkBad : Status} := refl
+
+def status-he-chunk-prem : evidence {statusHe (headerEnd chunkPrem) (methodCode chunkPrem) (spanEq (versionTok chunkPrem) b"HTTP/1.0") (toU64 0) (scan chunkPrem) chunkPrem ≡ statusOfAt (toU64 0) (scan chunkPrem) chunkPrem : Status} := refl
+
+def status-he-chunk-prem-at : evidence {statusHe (headerEnd chunkPrem) (methodCode chunkPrem) (spanEq (versionTok chunkPrem) b"HTTP/1.0") (rememberEnd (toU64 0) chunkPrem) (scan chunkPrem) chunkPrem ≡ statusOfAt (rememberEnd (toU64 0) chunkPrem) (scan chunkPrem) chunkPrem : Status} := refl
+
+def status-he-cont : evidence {statusHe (headerEnd contBuf) (methodCode contBuf) (spanEq (versionTok contBuf) b"HTTP/1.0") (toU64 0) (scan contBuf) contBuf ≡ statusOfAt (toU64 0) (scan contBuf) contBuf : Status} := refl
+
+def status-he-cont-at : evidence {statusHe (headerEnd contBuf) (methodCode contBuf) (spanEq (versionTok contBuf) b"HTTP/1.0") (rememberEnd (toU64 0) contBuf) (scan contBuf) contBuf ≡ statusOfAt (rememberEnd (toU64 0) contBuf) (scan contBuf) contBuf : Status} := refl
+
+def status-he-head : evidence {statusHe (headerEnd headBuf) (methodCode headBuf) (spanEq (versionTok headBuf) b"HTTP/1.0") (toU64 0) (scan headBuf) headBuf ≡ statusOfAt (toU64 0) (scan headBuf) headBuf : Status} := refl
+
+def status-he-head-at : evidence {statusHe (headerEnd headBuf) (methodCode headBuf) (spanEq (versionTok headBuf) b"HTTP/1.0") (rememberEnd (toU64 0) headBuf) (scan headBuf) headBuf ≡ statusOfAt (rememberEnd (toU64 0) headBuf) (scan headBuf) headBuf : Status} := refl
+
+def status-he-close : evidence {statusHe (headerEnd closeBuf) (methodCode closeBuf) (spanEq (versionTok closeBuf) b"HTTP/1.0") (toU64 0) (scan closeBuf) closeBuf ≡ statusOfAt (toU64 0) (scan closeBuf) closeBuf : Status} := refl
+
+def status-he-close-at : evidence {statusHe (headerEnd closeBuf) (methodCode closeBuf) (spanEq (versionTok closeBuf) b"HTTP/1.0") (rememberEnd (toU64 0) closeBuf) (scan closeBuf) closeBuf ≡ statusOfAt (rememberEnd (toU64 0) closeBuf) (scan closeBuf) closeBuf : Status} := refl
+
+def status-he-http10 : evidence {statusHe (headerEnd http10Buf) (methodCode http10Buf) (spanEq (versionTok http10Buf) b"HTTP/1.0") (toU64 0) (scan http10Buf) http10Buf ≡ statusOfAt (toU64 0) (scan http10Buf) http10Buf : Status} := refl
+
+def status-he-http10-at : evidence {statusHe (headerEnd http10Buf) (methodCode http10Buf) (spanEq (versionTok http10Buf) b"HTTP/1.0") (rememberEnd (toU64 0) http10Buf) (scan http10Buf) http10Buf ≡ statusOfAt (rememberEnd (toU64 0) http10Buf) (scan http10Buf) http10Buf : Status} := refl
+
+def status-he-two : evidence {statusHe (headerEnd twoGet) (methodCode twoGet) (spanEq (versionTok twoGet) b"HTTP/1.0") (toU64 0) (scan twoGet) twoGet ≡ statusOfAt (toU64 0) (scan twoGet) twoGet : Status} := refl
+
+def status-he-two-at : evidence {statusHe (headerEnd twoGet) (methodCode twoGet) (spanEq (versionTok twoGet) b"HTTP/1.0") (rememberEnd (toU64 0) twoGet) (scan twoGet) twoGet ≡ statusOfAt (rememberEnd (toU64 0) twoGet) (scan twoGet) twoGet : Status} := refl
+
+def status-he-pipe-part : evidence {statusHe (headerEnd pipePart) (methodCode pipePart) (spanEq (versionTok pipePart) b"HTTP/1.0") (toU64 0) (scan pipePart) pipePart ≡ statusOfAt (toU64 0) (scan pipePart) pipePart : Status} := refl
+
+def status-he-pipe-part-at : evidence {statusHe (headerEnd pipePart) (methodCode pipePart) (spanEq (versionTok pipePart) b"HTTP/1.0") (rememberEnd (toU64 0) pipePart) (scan pipePart) pipePart ≡ statusOfAt (rememberEnd (toU64 0) pipePart) (scan pipePart) pipePart : Status} := refl
+
+def status-he-stream : evidence {statusHe (headerEnd streamBuf) (methodCode streamBuf) (spanEq (versionTok streamBuf) b"HTTP/1.0") (toU64 0) (scan streamBuf) streamBuf ≡ statusOfAt (toU64 0) (scan streamBuf) streamBuf : Status} := refl
+
+def status-he-stream-at : evidence {statusHe (headerEnd streamBuf) (methodCode streamBuf) (spanEq (versionTok streamBuf) b"HTTP/1.0") (rememberEnd (toU64 0) streamBuf) (scan streamBuf) streamBuf ≡ statusOfAt (rememberEnd (toU64 0) streamBuf) (scan streamBuf) streamBuf : Status} := refl
+
+def status-he-drip-pre : evidence {statusHe (headerEnd dripPre) (methodCode dripPre) (spanEq (versionTok dripPre) b"HTTP/1.0") (toU64 0) (scan dripPre) dripPre ≡ statusOfAt (toU64 0) (scan dripPre) dripPre : Status} := refl
+
+def status-he-drip-pre-at : evidence {statusHe (headerEnd dripPre) (methodCode dripPre) (spanEq (versionTok dripPre) b"HTTP/1.0") (rememberEnd (toU64 0) dripPre) (scan dripPre) dripPre ≡ statusOfAt (rememberEnd (toU64 0) dripPre) (scan dripPre) dripPre : Status} := refl
+
+def status-he-drip-full : evidence {statusHe (headerEnd dripFull) (methodCode dripFull) (spanEq (versionTok dripFull) b"HTTP/1.0") (toU64 0) (scan dripFull) dripFull ≡ statusOfAt (toU64 0) (scan dripFull) dripFull : Status} := refl
+
+def status-he-drip-full-at : evidence {statusHe (headerEnd dripFull) (methodCode dripFull) (spanEq (versionTok dripFull) b"HTTP/1.0") (rememberEnd (toU64 0) dripFull) (scan dripFull) dripFull ≡ statusOfAt (rememberEnd (toU64 0) dripFull) (scan dripFull) dripFull : Status} := refl
+
+def status-he-name-space : evidence {statusHe (headerEnd b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (methodCode b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (spanEq (versionTok b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"HTTP/1.0") (toU64 0) (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" ≡ statusOfAt (toU64 0) (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" : Status} := refl
+
+def status-he-name-space-at : evidence {statusHe (headerEnd b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (methodCode b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (spanEq (versionTok b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"HTTP/1.0") (rememberEnd (toU64 0) b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" ≡ statusOfAt (rememberEnd (toU64 0) b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" : Status} := refl
+
+-- onBufV runs on the mark clock. stamp puts the adapter clock back.
+-- A read that waits arms now+idle, or keeps a carried deadline. A
+-- reply parks with wake 0. The verdict itself carries wake 1 or 0.
+
+def wake-read-arm : evidence {wakeOf (onBuf (toU64 0) (toU64 0) lineBuf max10 (toU64 5) (toU64 0) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0)) ≡ toU64 12 : U64} := refl
+
+def wake-read-dl : evidence {wakeOf (onBuf (toU64 0) (toU64 0) lineBuf max10 (toU64 5) (toU64 9) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0)) ≡ toU64 9 : U64} := refl
+
+def wake-cont-arm : evidence {wakeOf (onBuf (toU64 0) (toU64 0) contBuf max10 (toU64 5) (toU64 0) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0)) ≡ toU64 12 : U64} := refl
+
+def wake-reply-zero : evidence {wakeOf (onBuf (toU64 0) (toU64 0) getBuf max10 (toU64 5) (toU64 9) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0)) ≡ toU64 0 : U64} := refl
+
+def verdict-mark : evidence {wakeOf (onBufV (toU64 0) (toU64 0) lineBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0)) ≡ toU64 1 : U64} := refl
+
+def verdict-reply : evidence {onBuf (toU64 0) (toU64 0) getBuf max10 (toU64 5) (toU64 9) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0) ≡ onBufV (toU64 0) (toU64 0) getBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def verdict-line : evidence {onBuf (toU64 0) (toU64 0) lineBuf max10 (toU64 5) (toU64 0) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0) ≡ stamp (onBufV (toU64 0) (toU64 0) lineBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0)) (toU64 5) (toU64 0) (toU64 7) : Out} := refl
+
+-- onBufV of a finished request does not read bytes past the frame.
+-- The host memoizes that verdict on the frame. A short body, an
+-- open header, a streaming body, and an oversized head stay on the
+-- whole slice.
+
+def markRead : run Π (+ s : Slice) → Out :=
+  λ (+ s : Slice) →
+    onBufV (toU64 0) (toU64 0) s max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def markFin : run Π (+ s : Slice) → Out :=
+  λ (+ s : Slice) →
+    onBufV (toU64 1) (toU64 0) s max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def getOther : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n\r\nPOST /z HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nZ"
+
+def postNext : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcdGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def read-pipe : evidence {markRead twoGet ≡ markRead (readSlice twoGet) : Out} := refl
+
+def read-pipe-get : evidence {markRead twoGet ≡ markRead getBuf : Out} := refl
+
+def read-other : evidence {markRead getOther ≡ markRead (readSlice getOther) : Out} := refl
+
+def read-post : evidence {markRead postNext ≡ markRead (readSlice postNext) : Out} := refl
+
+def read-post-body : evidence {markRead postNext ≡ markRead postBody : Out} := refl
+
+def read-chunk : evidence {markRead chunkPipe ≡ markRead (readSlice chunkPipe) : Out} := refl
+
+def read-fin : evidence {markFin twoGet ≡ markFin (readSlice twoGet) : Out} := refl
+
+def read-at-zero : evidence {frameEndAt (toU64 0) (toU64 0) (toU64 0) (toU64 0) twoGet ≡ frameEnd twoGet : U64} := refl
+
+def read-at-hend : evidence {frameEndAt (headerEnd getBuf) (toU64 0) (toU64 0) (toU64 0) twoGet ≡ frameEnd twoGet : U64} := refl
+
+def read-at-bad : evidence {frameEndAt (toU64 5) (toU64 0) (toU64 1) (toU64 0) twoGet ≡ sliceLen twoGet : U64} := refl
+
+def read-stored : evidence {onBufV (toU64 0) (toU64 0) twoGet max10 (headerEnd getBuf) (toU64 0) (toU64 0) (toU64 0) ≡ onBufV (toU64 0) (toU64 0) (readSlice twoGet) max10 (headerEnd getBuf) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def read-short-stable : evidence {frameStable postShort ≡ false : Bool} := refl
+
+def read-short-end : evidence {frameEnd postShort ≡ sliceLen postShort : U64} := refl
+
+def read-stream-stable : evidence {frameStable streamBuf ≡ false : Bool} := refl
+
+def read-stream-end : evidence {frameEnd streamBuf ≡ sliceLen streamBuf : U64} := refl
+
+def read-cap-stable : evidence {frameStable capHdr ≡ false : Bool} := refl
+
+def read-cap-end : evidence {frameEnd capHdr ≡ sliceLen capHdr : U64} := refl
+
+def read-cap-done-stable : evidence {frameStable capHdrDone ≡ false : Bool} := refl
+
+def read-cap-done-end : evidence {frameEnd capHdrDone ≡ sliceLen capHdrDone : U64} := refl

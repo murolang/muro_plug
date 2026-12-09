@@ -4,7 +4,7 @@ defmodule MuroPlug.MixProject do
   def project do
     [
       app: :muro_plug,
-      version: "0.2.3",
+      version: "0.2.4",
       elixir: "~> 1.20",
       compilers: Mix.compilers() ++ [:muro_inline],
       start_permanent: Mix.env() == :prod,
@@ -38,7 +38,7 @@ defmodule MuroPlug.MixProject do
 
   defp deps do
     [
-      {:muro, "~> 0.26.3"},
+      {:muro, "~> 0.27.8"},
       {:thousand_island, "~> 1.0"},
       {:plug, "~> 1.16"},
       {:websock, "~> 0.5"},
@@ -71,15 +71,16 @@ defmodule MuroPlug.MixProject do
 end
 
 # OTP inlines a local call only when the module asks for it with
-# `@compile`. muro 0.26.3 already writes `@compile {:inline, ...}`
-# for the book's helpers and `muro_u64/1`. The remaining gap is the
-# compiler's inliner size and a module-wide `:inline`: without them,
-# helpers can still miss inlining across larger callers. The emitted
-# files must stay the bytes `mix muro.gen` writes. This compiler loads
-# each one, adds one `@compile [:inline, {:inline_size, 100}]` line
-# after `defmodule` (and the step's word-predicate list), and replaces
-# the beam. Inlining keeps every export and every clause; the books
-# still make every protocol decision.
+# `@compile`. muro 0.27.8 already writes `@compile {:inline, ...}`
+# for the book's helpers and `muro_u64/1`. It does not write a
+# module-wide `:inline`, nor `inline_size`, `inline_effort`, or
+# `inline_unroll`. Without those, helpers can still miss inlining
+# across larger callers. The emitted files must stay the bytes
+# `mix muro.gen` writes. This compiler loads each one, adds one
+# `@compile` line after `defmodule` (the step's word-predicate list
+# plus the module-wide inliner), and replaces the beam. Inlining
+# keeps every export and every clause; the books still make every
+# protocol decision.
 defmodule Mix.Tasks.Compile.MuroInline do
   use Mix.Task.Compiler
 

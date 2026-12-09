@@ -15,9 +15,9 @@ defmodule MuroPlug.PhoenixAdapter do
 
   The `:http` and `:https` keyword lists are each passed to
   `MuroPlug.child_spec/1` (`:port`, `:ip`, `:max_body`,
-  `:idle_timeout`, `:http2`, `:http2_options`,
-  `:thousand_island_options`, and for `:https` the TLS options listed
-  there). Either or both may be set: each one is its
+  `:header_limit`, `:body_limit`, `:idle_timeout`, `:http2`,
+  `:http2_options`, `:thousand_island_options`, and for `:https` the
+  TLS options listed there). Either or both may be set: each one is its
   own MuroPlug server under the endpoint's supervisor, with child id
   `{endpoint, scheme}`. Relative TLS file paths in `:https` resolve
   against the endpoint's `:otp_app`, as in Plug.Cowboy and Bandit.
