@@ -9,7 +9,7 @@ protocol facts of a connection. Any Plug, or a
 
 ## Status
 
-Version 0.2.3: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
+Version 0.2.4: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
 on by default (ALPN `"h2"` over TLS and h2c with prior knowledge over TCP,
 next to HTTP/1.1 on the same port), and WebSockets (RFC 6455, through
 `WebSock`) over HTTP/1.1: `ws://` and `wss://`, including Phoenix channels
@@ -24,7 +24,7 @@ Add the [Hex](https://hex.pm/packages/muro_plug) dependency:
 ```elixir
 def deps do
   [
-    {:muro_plug, "~> 0.2.3"}
+    {:muro_plug, "~> 0.2.4"}
   ]
 end
 ```
@@ -250,8 +250,12 @@ upgrade_adapter(:websocket) ──▶ Adapter.upgrade/3 checks the handshake
   when the request line fit and the header block ran past the limit.
   muro-http #84 puts `headerLimit` and `bodyLimit` in `limits.muro`,
   both 16384. The step folds those constants in. A host that wants one
-  other pair replaces that file and re-emits. `:header_limit` and
-  `:body_limit` are what this adapter can change without a new emit.
+  other pair replaces that file and re-emits. The `:header_limit`
+  option can only lower the header block limit (`1..16_384`), because
+  the emitted step folds the 16384 constant in; a header block past
+  16384 needs that book change and a re-emit. A `:body_limit` other
+  than 16384, and a lower `:header_limit`, are applied by the host
+  around the emitted step.
   Hex muro `0.27.8` is locked (`{:muro, "~> 0.27.8"}` in `mix.exs`,
   `muro: "0.27.8"` in `muro.exs`, and `mix.lock` names that release).
   That compiler drops in-range U64 masks, lifts byte folds to private

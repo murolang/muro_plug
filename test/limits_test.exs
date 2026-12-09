@@ -153,6 +153,63 @@ defmodule MuroPlug.LimitsTest do
     assert streamed(port, 40) == "40"
   end
 
+  test "Expect: 100-continue with a raised body limit: one 100, body held, keep-alive next" do
+    limit = 20_000
+    port = serve({Probe, self()}, body_limit: limit, max_body: 1_000_000, http2: false)
+    s = connect(port)
+
+    # 16385 is past the book's 16384, so the book alone would stream.
+    :ok = :gen_tcp.send(s, continue_headers(@book + 1))
+    assert {:ok, "HTTP/1.1 100 Continue\r\n\r\n"} = :gen_tcp.recv(s, 0, 1_000)
+    refute_receive :entered, 400
+
+    :ok = :gen_tcp.send(s, String.duplicate("a", @book + 1))
+    assert_receive :entered, 2_000
+    assert {:ok, %{status: 200, body: body}, rest} = read(s)
+    assert body == Integer.to_string(@book + 1)
+    refute rest =~ "100 Continue"
+    assert {:error, :timeout} = :gen_tcp.recv(s, 0, 200)
+
+    next_on(s)
+  end
+
+  test "Expect: 100-continue with a lowered body limit: streams early, one 100" do
+    limit = 64
+    port = serve({Probe, self()}, body_limit: limit, http2: false)
+    s = connect(port)
+
+    # 100 is under the book's 16384, so the book alone would wait.
+    :ok = :gen_tcp.send(s, continue_headers(100))
+    assert {:ok, "HTTP/1.1 100 Continue\r\n\r\n"} = :gen_tcp.recv(s, 0, 1_000)
+    assert_receive :entered, 2_000
+
+    :ok = :gen_tcp.send(s, String.duplicate("b", 100))
+    assert {:ok, %{status: 200, body: "100"}, rest} = read(s)
+    refute rest =~ "100 Continue"
+    assert {:error, :timeout} = :gen_tcp.recv(s, 0, 200)
+
+    next_on(s)
+  end
+
+  test "a custom header limit answers 501 when the window is all tchar" do
+    limit = 96
+    port = serve({Probe, self()}, header_limit: limit, http2: false)
+    s = connect(port)
+    :ok = :gen_tcp.send(s, String.duplicate("a", limit + 1))
+    assert {:ok, %{status: 501}, ""} = read(s)
+    assert closed?(s)
+  end
+
+  test "a custom header limit answers 400 when the window has a non-tchar byte" do
+    limit = 96
+    port = serve({Probe, self()}, header_limit: limit, http2: false)
+    s = connect(port)
+    # A comma is not SP, not LF, and not tchar.
+    :ok = :gen_tcp.send(s, String.duplicate("a", 40) <> "," <> String.duplicate("a", limit - 40))
+    assert {:ok, %{status: 400}, ""} = read(s)
+    assert closed?(s)
+  end
+
   defp opts!(opts), do: MuroPlug.thousand_island_options([plug: Probe] ++ opts)
 
   defp finished_header(n) do
@@ -178,6 +235,9 @@ defmodule MuroPlug.LimitsTest do
     if byte_size(line) != limit + 1, do: raise(ArgumentError, "request line length")
     line
   end
+
+  defp continue_headers(n),
+    do: "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: #{n}\r\nExpect: 100-continue\r\n\r\n"
 
   defp cl_headers(n),
     do: "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: #{n}\r\n\r\n"

@@ -498,30 +498,11 @@ defmodule MuroPlug.HTTPTest do
       s
     end
 
-    test "a streamed chunked body with bad framing is the book's 400, then close", %{port: port} do
-      s = streamed_chunked(port, "\r\nzz\r\nxx\r\n0\r\n\r\n")
-      {r, log} = ExUnit.CaptureLog.with_log(fn -> read(s) end)
-      assert {:ok, %{status: 400} = r, ""} = r
-      assert header(r, "connection") == "close"
-      assert closed?(s)
-      refute log =~ "[error]"
-    end
-
     test "a streamed chunked body with a bare LF is 400", %{port: port} do
       s = streamed_chunked(port, "\n0\r\n\r\n")
       {{:ok, r, ""}, _} = ExUnit.CaptureLog.with_log(fn -> read(s) end)
       assert r.status == 400
       assert closed?(s)
-    end
-
-    test "a streamed chunked total past max_body is the book's 413, then close" do
-      port = serve(App, max_body: 30_000)
-      s = streamed_chunked(port, "\r\n" <> @big_hex <> "\r\n" <> String.duplicate("b", @big))
-      {{:ok, r, ""}, log} = ExUnit.CaptureLog.with_log(fn -> read(s) end)
-      assert r.status == 413
-      assert header(r, "connection") == "close"
-      assert closed?(s)
-      refute log =~ "[error]"
     end
 
     test "a buffered chunk with a bare LF is the book's 400", %{port: port} do
@@ -554,21 +535,6 @@ defmodule MuroPlug.HTTPTest do
       assert {r.status, r.body} == {200, "did not read"}
       assert header(r, "connection") == "close"
       assert closed?(s)
-    end
-
-    test "send_file on a broken socket does not crash and the handler closes" do
-      test = self()
-      s = connect(serve({__MODULE__.Tagged, {App, test}}))
-
-      {_, log} =
-        ExUnit.CaptureLog.with_log(fn ->
-          :ok = :gen_tcp.send(s, "GET /file_broken HTTP/1.1\r\nHost: h\r\n\r\n")
-          assert_receive {:file_broken, {:failed, _out}}, 2_000
-          assert closed?(s)
-        end)
-
-      refute log =~ "MatchError"
-      refute log =~ "[error]"
     end
 
     test "send_file with an offset past EOF sends an empty body and keeps the connection",

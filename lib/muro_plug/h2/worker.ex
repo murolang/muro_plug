@@ -74,12 +74,24 @@ defmodule MuroPlug.H2.Worker do
     error = Process.get(Adapter.body_error_key())
     status = status_of(kind, reason)
 
-    if error == nil and status >= 500,
-      do: Logger.error(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
+    began = Process.get(Adapter.sent_key())
+
+    cond do
+      error != nil or status < 500 ->
+        :ok
+
+      # The response had begun, so the stream is reset. That is the
+      # expected outcome, not a server error worth an [error] line.
+      began ->
+        Logger.debug(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
+
+      true ->
+        Logger.error(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
+    end
 
     cond do
       # The response had begun: all that is left is to reset the stream.
-      Process.get(Adapter.sent_key()) ->
+      began ->
         send(payload.session, {:muro_h2, :reset, payload.sid, 2})
 
       match?({:status, _}, error) ->
