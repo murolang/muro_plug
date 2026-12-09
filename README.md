@@ -72,8 +72,10 @@ config :my_app, MyAppWeb.Endpoint,
 Options (`MuroPlug.child_spec/1`, and the endpoint's `:http` and
 `:https` lists): `:plug`, `:scheme` (`:http` default, or `:https`),
 `:port` (default 4000 for `:http`, 4040 for `:https`), `:ip`,
-`:max_body` (the book's `max`, default 8_000_000), `:idle_timeout`
-(default 60_000 ms), `:http2` (default `true`), `:http2_options`, and
+`:max_body` (the book's `max`, default 8_000_000), `:header_limit`
+(HTTP/1.1 header block, default 16_384), `:body_limit` (HTTP/1.1
+buffered body, default 16_384), `:idle_timeout` (default 60_000 ms),
+`:http2` (default `true`), `:http2_options`, and
 `:thousand_island_options`.
 
 With `scheme: :https` the server runs on
@@ -90,7 +92,9 @@ Phoenix endpoint passes its own), `:cipher_suite` (`:strong` or
 `thousand_island_options: [transport_options: ...]` are used too, and
 top-level ones override them. `:ssl` is started before the listener. A
 bad `:scheme`, a missing key or certificate, a missing file, other
-ALPN protocol lists, an invalid `:http2` or `:http2_options`, or TLS options with `scheme: :http` (top-level or in
+ALPN protocol lists, an invalid `:http2` or `:http2_options`, a
+`:header_limit` outside `1..16_384`, a `:body_limit` outside
+`0..2^32-1`, or TLS options with `scheme: :http` (top-level or in
 `:transport_options`) raise `ArgumentError`.
 
 The handler and adapter are the same on both transports: Thousand
@@ -219,22 +223,46 @@ upgrade_adapter(:websocket) ──▶ Adapter.upgrade/3 checks the handshake
         (frames + WebSock callbacks on the same ThousandIsland.Socket)
 ```
 
-* `priv/muro/http/step.muro` and `request.muro` are byte-identical
-  copies of muro-http
-  [`239a815`](https://github.com/murolang/muro-http/commit/239a815)
-  (muro-http #33: resume header scans instead of rescanning). A finished
-  header block is 400 when a field name is not a non-empty tchar token,
-  when a value contains NUL or another CTL besides HTAB, when a value
-  has a bare CR, or when the request target contains NUL. While the
-  header end is unknown the book parks a scan cursor and the next chunk
-  continues from there. Hex muro `0.26.3` is locked
-  (`{:muro, "~> 0.26.3"}` in `mix.exs`, and `mix.lock` names that
-  release). That compiler drops in-range U64 masks, lifts byte folds
-  to private functions, writes `@compile {:inline, ...}` on the
-  helpers, emits the header scans as `:binary.match` and a class scan
-  as one search, and lowers `sliceUntil`, `sliceAfter`, `slice`, and
-  `sliceGet` to inlined helpers that scan the first 16 octets by
-  pattern matching and slice with `binary_part/3`.
+* `priv/muro/http/step.muro`, `request.muro`, and `limits.muro` are
+  byte-identical copies of muro-http
+  [`6727eec`](https://github.com/murolang/muro-http/commit/6727eec).
+  The HTTP/2 books under `priv/muro/http2/` are the same bytes as that
+  commit. A finished header block is 400 when a field name is not a
+  non-empty tchar token, when a value contains NUL or another CTL
+  besides HTAB, when a value has a bare CR, or when the request target
+  contains NUL. While the header end is unknown the book parks a scan
+  cursor and the next chunk continues from there.
+  muro-http #63 closes the step when a `100 Continue` write fails
+  after the peer has already closed (book phase 8). A failed write
+  while the connection is still the read (phase 6) still parks the
+  interim.
+  muro-http #64 rejects a `Host` with userinfo, a path, a raw comma,
+  or any byte outside the host grammar, and rejects an empty `Host`
+  on an HTTP/1.1 origin-form request. An empty `Host` on
+  asterisk-form, absolute-form, or HTTP/1.0 stays legal. A chunk
+  extension is checked and then ignored: a bare semicolon, a token
+  that is not tchar, or a control character is 400. BWS (SP or HTAB)
+  before the first `;` is legal. Bytes at or above 128 on the request
+  line are 400. A percent-encoded octet in the target stays, including
+  `%C0%AF`. `OPTIONS *` stays accepted. A request line with no LF in
+  the first `headerLimit` bytes is 414 when that window contains a SP,
+  501 when every byte is tchar, and 400 otherwise. 431 is the status
+  when the request line fit and the header block ran past the limit.
+  muro-http #84 puts `headerLimit` and `bodyLimit` in `limits.muro`,
+  both 16384. The step folds those constants in. A host that wants one
+  other pair replaces that file and re-emits. `:header_limit` and
+  `:body_limit` are what this adapter can change without a new emit.
+  Hex muro `0.27.8` is locked (`{:muro, "~> 0.27.8"}` in `mix.exs`,
+  `muro: "0.27.8"` in `muro.exs`, and `mix.lock` names that release).
+  That compiler drops in-range U64 masks, lifts byte folds to private
+  functions, writes `@compile {:inline, ...}` on the helpers, emits
+  the header scans as `:binary.match` and a class scan as one search,
+  and lowers `sliceUntil`, `sliceAfter`, `slice`, and `sliceGet` to
+  inlined helpers that scan the first 16 octets by pattern matching
+  and slice with `binary_part/3`. It does not write a module-wide
+  `:inline`, `inline_size`, `inline_effort`, or `inline_unroll`.
+  `Mix.Tasks.Compile.MuroInline` adds those after `mix muro.gen`, and
+  the emitted sources stay the bytes the generator writes.
 * `lib/muro_plug/step.ex` (`MuroPlug.Step`) is generated by
   `mix muro.gen` from `muro.exs`. Do not edit it. `mix muro.gen --check`
   compares it with the book.
@@ -250,9 +278,10 @@ upgrade_adapter(:websocket) ──▶ Adapter.upgrade/3 checks the handshake
 * The host still owns: splitting the validated header block into
   Plug's `req_headers` (checked equal to the book's `headerName` /
   `headerValue` in `test/headers_test.exs`), decoding chunk data (the
-  book validates the framing), reading a streamed body (Content-Length
-  past 16384, or a chunk tail past 16384) from the socket, and rendering
-  status lines and headers.
+  book validates the framing), reading a streamed body (a
+  Content-Length past the buffered body limit, 16384 by default, or a
+  chunk tail past that limit) from the socket, and rendering status
+  lines and headers.
 * WebSocket framing after a `101` (`MuroPlug.WebSocket`,
   MuroPlug.WebSocket.Frame, MuroPlug.WebSocket.Connection) is host
   code; muro-http has no WebSocket book yet. The book still decides the

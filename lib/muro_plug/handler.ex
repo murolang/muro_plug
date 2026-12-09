@@ -42,7 +42,7 @@ defmodule MuroPlug.Handler do
 
   require Logger
 
-  alias MuroPlug.{Adapter, Book, Chunked, HTTP}
+  alias MuroPlug.{Adapter, Book, Chunked, HTTP, Step}
   alias MuroPlug.H2.Session
   alias MuroPlug.WebSocket.Connection
   alias ThousandIsland.Socket
@@ -57,7 +57,13 @@ defmodule MuroPlug.Handler do
     if opts.http2 != nil and alpn(socket) == "h2" do
       start_h2(socket, opts, peer, sock, <<>>)
     else
-      cfg = %{max_body: opts.max_body, idle: opts.idle_timeout}
+      cfg = %{
+        max_body: opts.max_body,
+        idle: opts.idle_timeout,
+        header_limit: opts.header_limit,
+        body_limit: opts.body_limit
+      }
+
       out = Book.step(Book.read_st(), :accepted, <<>>, cfg)
 
       state = %{
@@ -66,6 +72,9 @@ defmodule MuroPlug.Handler do
         cfg: cfg,
         st: Book.take(out),
         buf: <<>>,
+        # True after a 100 Continue has been written for this request.
+        # The host uses it only when :body_limit is not the book's.
+        cont_sent: false,
         peer: peer,
         sock: sock,
         # Plain TCP with HTTP/2 on: the first bytes may be the preface.
@@ -226,30 +235,152 @@ defmodule MuroPlug.Handler do
 
   ## The book's verdicts
 
-  defp act(%{cover: 1}, _socket, state), do: {:close, state}
+  # The emitted step folds headerLimit and bodyLimit in as 16384
+  # (priv/muro/http/limits.muro). When the listener asks for those
+  # defaults, this is the book's Out unchanged. A tighter header limit
+  # closes with the book's capCode on that shorter window. A different
+  # body limit moves only the buffer-or-stream threshold: the host
+  # waits where the book already chose to stream, or serves where the
+  # book is still waiting. The book would need headerLimit and
+  # bodyLimit as runtime arguments of stepFact (and of the comparisons
+  # in statusHe, capScan, streamLen, and chunkStatus) for that decision
+  # to live in the book. A header block past 16384 cannot be accepted
+  # here: stepFact has already refused it.
+  @book_header_limit 16_384
+  @book_body_limit 16_384
 
-  defp act(%{phase: phase} = out, socket, state) when phase in [2, 5] do
+  defp act(out, socket, state) do
+    if state.cfg.header_limit == @book_header_limit and
+         state.cfg.body_limit == @book_body_limit do
+      act_book(out, socket, state)
+    else
+      case header_cap(state) do
+        nil -> act_tuned(out, socket, state)
+        status ->
+          _ = Socket.send(socket, HTTP.status_close(status))
+          {:close, state}
+      end
+    end
+  end
+
+  defp act_tuned(%{read_more: 1} = out, socket, state) do
+    if stream_early?(out, state) do
+      serve(promote(out, state), socket, state)
+    else
+      {:continue, %{state | st: Book.take(out)}}
+    end
+  end
+
+  defp act_tuned(%{phase: 3, span: 2} = out, socket, state) do
+    if hold_body?(out, state) do
+      {:continue, %{state | st: defer_st(out, state)}}
+    else
+      serve(out, socket, state)
+    end
+  end
+
+  defp act_tuned(out, socket, state), do: act_book(out, socket, state)
+
+  defp act_book(%{cover: 1}, _socket, state), do: {:close, state}
+
+  defp act_book(%{phase: phase} = out, socket, state) when phase in [2, 5] do
     if out.status_now == 1 and out.code > 0, do: Socket.send(socket, HTTP.status_close(out.code))
     {:close, state}
   end
 
-  defp act(%{read_more: 1} = out, _socket, state),
+  defp act_book(%{read_more: 1} = out, _socket, state),
     do: {:continue, %{state | st: Book.take(out)}}
 
-  defp act(%{span: 6} = out, socket, state),
+  defp act_book(%{span: 6} = out, socket, state),
     do: write_then(out, HTTP.continue(), socket, state)
 
-  defp act(%{phase: 1, span: 2} = out, socket, state),
+  defp act_book(%{phase: 1, span: 2} = out, socket, state),
     do: write_then(out, HTTP.status_close(out.code), socket, state)
 
-  defp act(%{phase: 3, span: 2} = out, socket, state), do: serve(out, socket, state)
+  defp act_book(%{phase: 3, span: 2} = out, socket, state), do: serve(out, socket, state)
 
-  defp act(_out, _socket, state), do: {:close, state}
+  defp act_book(_out, _socket, state), do: {:close, state}
+
+  # Unfinished headers park a scan cursor in te, saw_cl, and cl. Those
+  # words are framing facts only once hend is a real header end.
+  defp known_end?(hend, buf) when is_integer(hend) and hend > 0 and hend <= byte_size(buf),
+    do: true
+
+  defp known_end?(_, _), do: false
+
+  defp header_cap(%{buf: buf, cfg: %{header_limit: limit}}) when limit < @book_header_limit do
+    size = byte_size(buf)
+
+    if size > limit and Step.headerEnd(buf) > limit do
+      # capScan takes the first headerLimit bytes. A shorter buffer
+      # slices to empty, and capCode then answers 501. Pad with tchar
+      # so only this window sets the LF / SP / non-tchar bits. The book
+      # would need capCode to scan min(headerLimit, sliceLen), or
+      # headerLimit as a runtime argument, for the host to pass the
+      # window through unchanged.
+      window = binary_part(buf, 0, limit)
+      Step.capCode(window <> :binary.copy("a", @book_header_limit - limit))
+    else
+      nil
+    end
+  end
+
+  defp header_cap(_state), do: nil
+
+  # The book is still waiting on a body it would buffer at 16384.
+  # The listener's lower body_limit streams it now.
+  defp stream_early?(out, %{buf: buf, cfg: %{body_limit: limit}}) when limit < @book_body_limit do
+    case framing(out, buf) do
+      {:cl, cl, false} -> cl > limit
+      {:chunk, tail, false} -> tail > limit
+      _ -> false
+    end
+  end
+
+  defp stream_early?(_out, _state), do: false
+
+  # The book already chose to stream because the body is past 16384.
+  # The listener's higher body_limit keeps buffering.
+  defp hold_body?(out, %{buf: buf, cfg: %{body_limit: limit}}) when limit > @book_body_limit do
+    case framing(out, buf) do
+      {:cl, cl, false} -> cl > @book_body_limit and cl <= limit
+      {:chunk, tail, false} -> tail > @book_body_limit and tail <= limit
+      _ -> false
+    end
+  end
+
+  defp hold_body?(_out, _state), do: false
+
+  defp framing(%{hend: hend, te: te, saw_cl: saw, cl: cl}, buf) do
+    if known_end?(hend, buf) do
+      done = hend + cl <= byte_size(buf)
+
+      cond do
+        saw == 1 and te == 0 -> {:cl, cl, done}
+        te == 1 and saw == 0 -> {:chunk, byte_size(buf) - hend, Book.chunk_done?(%{hend: hend}, buf)}
+        true -> :other
+      end
+    else
+      :open
+    end
+  end
+
+  defp promote(%{hend: hend, te: te, saw_cl: saw, cl: cl}, %{buf: buf}) do
+    Step.replyKeep(Step.keepOf(buf), hend, te, saw, cl) |> Book.out()
+  end
+
+  # Phase 7 is the read after 100 Continue, so a later short body does
+  # not park a second interim. Phase 0 is a read that has not sent one.
+  defp defer_st(%{hend: hend, te: te, saw_cl: saw, cl: cl}, state) do
+    phase = if state.cont_sent, do: 7, else: 0
+    {:st, phase, 0, 0, 0, hend, te, saw, cl}
+  end
 
   defp write_then(out, data, socket, state) do
     case Socket.send(socket, data) do
       :ok ->
         n = IO.iodata_length(data)
+        state = if out.span == 6, do: %{state | cont_sent: true}, else: state
         act(Book.step(Book.take(out), :wrote, state.buf, state.cfg, n, n), socket, state)
 
       {:error, _} ->
@@ -473,6 +604,8 @@ defmodule MuroPlug.Handler do
   defp wrote(out, n, %Adapter{} = p, tail, socket, state) do
     buf = state.buf
     next = Book.step(Book.take(out), :wrote, buf, state.cfg, n, n)
+    # The response finished this request. A pipelined tail is a new one.
+    state = %{state | cont_sent: false}
 
     cond do
       next.phase in [2, 5] ->

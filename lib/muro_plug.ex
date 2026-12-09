@@ -48,6 +48,30 @@ defmodule MuroPlug do
     * `:ip` — listen address tuple. Defaults to all interfaces.
     * `:max_body` — the book's `max`: a Content-Length or chunked
       total past this is 413. Defaults to `8_000_000`.
+    * `:header_limit` - the HTTP/1.1 header block limit, the book's
+      `headerLimit`. A block of this many bytes is still legal. One
+      byte past it, with the headers unfinished or the block ending
+      past the limit, is closed with the book's cap status for that
+      window: 414 when the window holds a SP and no LF, 501 when every
+      byte is a tchar, 400 otherwise, and 431 when the request line
+      fit. Defaults to `16_384`, the 0.2.3 threshold and the value in
+      `priv/muro/http/limits.muro`. The vendored step compares the
+      block with that constant inside `stepFact`, so the option cannot
+      be raised above `16_384`. A larger block needs `headerLimit` as
+      a runtime argument of the step. Replacing `limits.muro` and
+      re-emitting fixes one limit for every listener. This is not
+      `:http2_options` `:max_header_block` (one HTTP/2 header block,
+      default 65_536).
+    * `:body_limit` - the HTTP/1.1 buffered body limit, the book's
+      `bodyLimit`. A declared body of this many bytes stays buffered.
+      One byte past it is streamed when the length is within
+      `:max_body`, and 413 when it is not. The same threshold applies
+      to an unfinished chunk tail. Defaults to `16_384`, the 0.2.3
+      threshold. `:max_body` is the 413 cap, not this threshold.
+      Values other than `16_384` are applied by the host around the
+      emitted step, because `bodyLimit` is a constant in the book.
+      The step would have to take `bodyLimit` as a runtime argument
+      for every emit target to share that decision.
     * `:idle_timeout` — the book's idle budget in milliseconds, and
       the Thousand Island read timeout. Defaults to `60_000`.
     * `:http2` — serve HTTP/2. Defaults to `true`: over `:https` it is
@@ -131,6 +155,14 @@ defmodule MuroPlug do
     :alpn_preferred_protocols
   ]
 
+  # priv/muro/http/limits.muro. The emitted step folds these in, so a
+  # header block past 16384 is already refused before the host can
+  # accept it. A body past 16384 is already a stream decision.
+  @book_header_limit 16_384
+  @book_body_limit 16_384
+  @header_limit_range 1..16_384
+  @body_limit_range 0..0xFFFFFFFF
+
   @alpn_h1 ["http/1.1"]
   @alpn_h2 ["h2", "http/1.1"]
   @http2_options [
@@ -185,6 +217,21 @@ defmodule MuroPlug do
 
     idle = Keyword.get(opts, :idle_timeout, 60_000)
     max_body = Keyword.get(opts, :max_body, 8_000_000)
+
+    header_limit =
+      limit_option!(
+        :header_limit,
+        Keyword.get(opts, :header_limit, @book_header_limit),
+        @header_limit_range
+      )
+
+    body_limit =
+      limit_option!(
+        :body_limit,
+        Keyword.get(opts, :body_limit, @book_body_limit),
+        @body_limit_range
+      )
+
     ti = Keyword.get(opts, :thousand_island_options, [])
 
     transport =
@@ -207,6 +254,8 @@ defmodule MuroPlug do
         scheme: Atom.to_string(scheme),
         max_body: max_body,
         idle_timeout: idle,
+        header_limit: header_limit,
+        body_limit: body_limit,
         http2: http2 && Map.put(http2, :max_body, max_body)
       }
     )
@@ -238,6 +287,26 @@ defmodule MuroPlug do
       other ->
         raise ArgumentError, "MuroPlug: invalid :http2 #{inspect(other)}, expected a boolean"
     end
+  end
+
+  defp limit_option!(name, value, range) do
+    unless is_integer(value) and value in range do
+      raise ArgumentError, limit_message(name, value, range)
+    end
+
+    value
+  end
+
+  defp limit_message(:header_limit, value, range) do
+    "MuroPlug: :header_limit must be in #{inspect(range)}, got #{inspect(value)}. " <>
+      "The vendored step compares the block with headerLimit inside stepFact " <>
+      "(16384 in priv/muro/http/limits.muro). A larger block needs headerLimit " <>
+      "as a runtime argument of that step. Replacing limits.muro and re-emitting " <>
+      "fixes one limit for every listener."
+  end
+
+  defp limit_message(name, value, range) do
+    "MuroPlug: #{inspect(name)} must be in #{inspect(range)}, got #{inspect(value)}"
   end
 
   defp http2_option!(k, v) do
