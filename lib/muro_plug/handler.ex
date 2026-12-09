@@ -255,7 +255,9 @@ defmodule MuroPlug.Handler do
       act_book(out, socket, state)
     else
       case header_cap(state) do
-        nil -> act_tuned(out, socket, state)
+        nil ->
+          act_tuned(out, socket, state)
+
         status ->
           _ = Socket.send(socket, HTTP.status_close(status))
           {:close, state}
@@ -356,9 +358,14 @@ defmodule MuroPlug.Handler do
       done = hend + cl <= byte_size(buf)
 
       cond do
-        saw == 1 and te == 0 -> {:cl, cl, done}
-        te == 1 and saw == 0 -> {:chunk, byte_size(buf) - hend, Book.chunk_done?(%{hend: hend}, buf)}
-        true -> :other
+        saw == 1 and te == 0 ->
+          {:cl, cl, done}
+
+        te == 1 and saw == 0 ->
+          {:chunk, byte_size(buf) - hend, Book.chunk_done?(%{hend: hend}, buf)}
+
+        true ->
+          :other
       end
     else
       :open
