@@ -1,5 +1,5 @@
 defmodule MuroPlug.StepInlineTest do
-  # muro 0.26.3 writes `@compile {:inline, ...}` on helpers, and the
+  # muro 0.27.8 writes `@compile {:inline, ...}` on helpers, and the
   # mix compiler still injects the step's word-predicate list plus the
   # module-wide inliner. This checks the beam that mix loaded.
   use ExUnit.Case, async: true

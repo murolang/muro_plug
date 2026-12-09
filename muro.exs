@@ -1,5 +1,5 @@
 [
-  muro: "0.26.3",
+  muro: "0.27.8",
   fuel: 5_000_000,
   modules: [
     {"priv/muro/http/step.muro", MuroPlug.Step, "lib/muro_plug/step.ex"},
