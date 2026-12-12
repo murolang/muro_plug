@@ -467,10 +467,13 @@ defmodule MuroPlug.Handler do
   ## One finished request
 
   defp serve(req, socket, state) do
-    # A pipelined tail classified in the same turn as a response whose
-    # shutdown exit arrived while the Plug ran. Do not enter the Plug.
+    # Shutdown became visible after `wrote/6` looked, and no span is
+    # open: a complete buffered follow-up. Drop it. `finish_request/3`
+    # would open a span and stop it with `error: :shutdown`. An
+    # incomplete request is not served here. `handle_shutdown/2` ends
+    # that span with `error: :shutdown` when `req_at` is set.
     if Shutdown.pending?() and state.span == nil do
-      {:close, finish_request(state, socket, %{error: :shutdown})}
+      {:close, %{state | req_at: nil, span: nil}}
     else
       serve_now(req, socket, state)
     end

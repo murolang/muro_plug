@@ -23,6 +23,22 @@ defmodule MuroPlug.DrainTest do
           send(opts[:test], :next)
           send_resp(conn, 200, "next")
 
+        "/race" ->
+          send(opts[:test], {:hold, self()})
+
+          receive do
+            {:go, counter} ->
+              # `hand` and `wrote/6` stay clear. The next check is
+              # `serve/3`, which is where a shutdown that arrived
+              # between those two must drop the follow-up.
+              MuroPlug.Shutdown.pin(fn ->
+                :counters.add(counter, 1, 1)
+                :counters.get(counter, 1) >= 3
+              end)
+
+              send_resp(conn, 200, "finished")
+          end
+
         _ ->
           send_resp(conn, 200, "ok")
       end
@@ -120,6 +136,35 @@ defmodule MuroPlug.DrainTest do
     assert :ok = Task.await(stopper)
     # The follow-up never became a request span.
     assert [_one] = spans()
+  end
+
+  test "a complete pipelined follow-up starts no span when shutdown arrives before serve" do
+    {server, port} = start_server()
+    s = connect(port)
+
+    :ok =
+      :gen_tcp.send(
+        s,
+        "GET /race HTTP/1.1\r\nHost: h\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n"
+      )
+
+    assert_receive {:hold, conn}, 2_000
+    refute_receive :next, 50
+    counter = :counters.new(1, [:atomics])
+    send(conn, {:go, counter})
+    assert {:ok, resp, rest} = read(s)
+    assert resp.body == "finished"
+    assert rest == ""
+    refute_receive :next, 50
+    assert closed?(s)
+    if Process.alive?(server), do: Supervisor.stop(server, :normal, 1_000)
+
+    # `serve/3` ran (the third `pending?/0`). The follow-up was complete
+    # in the buffer and was dropped with no span of its own.
+    assert :counters.get(counter, 1) >= 3
+    assert [meta] = spans()
+    assert meta.status == 200
+    refute Map.has_key?(meta, :error)
   end
 
   test "a partial request is not answered and its span ends with :shutdown" do

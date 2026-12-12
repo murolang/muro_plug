@@ -374,14 +374,35 @@ defmodule MuroPlug.H2.Session do
     end
   end
 
-  # A worker that exits without reporting still wrote whatever DATA this
-  # session has put on the wire. A report that already names
-  # `:resp_body_bytes` (the worker's own tally) is left alone.
+  # `info.resp` is DATA payload `Socket.send/2` has written. A worker
+  # tally can be smaller: `send_one/2` may write some DATA for a job and
+  # `fail_job/3` then answer `{:error, :closed}` for the rest without
+  # cancelling the worker, so the worker never counts those octets.
+  # Once any DATA has been written, that session total is what `:stop`
+  # and `:exception` report. Otherwise the worker's tally stands.
   defp ending_with_bytes(info, {:stop, report}) do
-    {:stop, Map.put_new(report, :resp_body_bytes, resp_of(info))}
+    {:stop, Map.put(report, :resp_body_bytes, resp_total(info, report))}
   end
 
-  defp ending_with_bytes(_info, ending), do: ending
+  defp ending_with_bytes(info, {:exception, kind, reason, stack, meta}) do
+    {:exception, kind, reason, stack, Map.put(meta, :resp_body_bytes, resp_total(info, meta))}
+  end
+
+  defp resp_total(info, report) do
+    session = resp_of(info)
+
+    if session > 0 do
+      session
+    else
+      case report_resp(report) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> 0
+      end
+    end
+  end
+
+  defp report_resp(%{resp_body_bytes: n}), do: n
+  defp report_resp(_report), do: 0
 
   defp resp_of(%{resp: n}) when is_integer(n) and n >= 0, do: n
   defp resp_of(_info), do: 0
@@ -406,7 +427,16 @@ defmodule MuroPlug.H2.Session do
   end
 
   defp emit_saved(info, {:exception, kind, reason, stack, meta}) do
-    Telemetry.span_exception(info.span, kind, reason, stack, put_conn(%{}, meta[:conn]))
+    {resp, meta} = Map.pop(meta, :resp_body_bytes, 0)
+
+    Telemetry.span_exception(
+      info.span,
+      kind,
+      reason,
+      stack,
+      put_conn(%{}, meta[:conn]),
+      %{req_body_bytes: info.req, resp_body_bytes: resp}
+    )
   end
 
   defp put_conn(meta, %Plug.Conn{} = conn), do: Map.put(meta, :conn, conn)

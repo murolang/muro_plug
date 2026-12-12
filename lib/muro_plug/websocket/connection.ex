@@ -595,9 +595,9 @@ defmodule MuroPlug.WebSocket.Connection do
 
   defp push(msgs, socket, conn) do
     case encode_all(msgs, conn) do
-      {:ok, data, conn} ->
+      {:ok, data, tallies, conn} ->
         case Socket.send(socket, data) do
-          :ok -> {:continue, conn}
+          :ok -> {:continue, commit_send(conn, tallies)}
           {:error, reason} -> {:close, terminate(%{conn | phase: :closed}, {:error, reason})}
         end
 
@@ -607,27 +607,28 @@ defmodule MuroPlug.WebSocket.Connection do
     end
   end
 
-  # Encode while the :zlib streams are still open, write the close,
-  # then `terminate/2` (which emits `:stop` and runs
-  # `WebSock.terminate/2`). The close payload counts only after that
-  # write succeeds. A failed write on a clean stop becomes the span's
-  # `:error`; an error stop keeps the reason the callback is given.
+  # Encode while the :zlib streams are still open, write, then
+  # `terminate/2` (which emits `:stop` and runs `WebSock.terminate/2`).
+  # Outgoing data frames and the close payload count only after that
+  # write succeeds, so a failed write does not inflate `:stop`. A failed
+  # write on a clean stop becomes the span's `:error`; an error stop
+  # keeps the reason the callback is given.
   defp stop(reason, detail, msgs, socket, conn) do
     close_reason = if reason == :normal, do: :normal, else: {:error, reason}
 
     case encode_all(msgs, conn) do
-      {:ok, data, conn} ->
-        finish_stop(socket, conn, [data, close_frame(detail)], detail, close_reason)
+      {:ok, data, tallies, conn} ->
+        finish_stop(socket, conn, [data, close_frame(detail)], tallies, detail, close_reason)
 
       {:error, _reason, conn} ->
-        finish_stop(socket, conn, close_frame(detail), detail, close_reason)
+        finish_stop(socket, conn, close_frame(detail), [], detail, close_reason)
     end
   end
 
-  defp finish_stop(socket, conn, data, detail, close_reason) do
+  defp finish_stop(socket, conn, data, tallies, detail, close_reason) do
     case Socket.send(socket, data) do
       :ok ->
-        conn = conn |> tally_close(detail) |> terminate(close_reason)
+        conn = conn |> commit_send(tallies) |> tally_close(detail) |> terminate(close_reason)
         Process.send_after(self(), @close_timer, conn.close_timeout)
         {:linger, %{conn | phase: :closing}}
 
@@ -646,16 +647,29 @@ defmodule MuroPlug.WebSocket.Connection do
   defp code_for({:shutdown, _}), do: 1000
   defp code_for(_), do: 1011
 
+  # Tallies are `{opcode, payload}` for frames not yet written.
+  # `push/3` and `stop/5` commit them only after `Socket.send/2`
+  # returns `:ok`. The payload is the bytes on the wire, compressed
+  # when permessage-deflate is in use.
   defp encode_all(msgs, conn) when is_list(msgs) do
-    Enum.reduce_while(msgs, {:ok, [], conn}, fn msg, {:ok, acc, conn} ->
+    Enum.reduce_while(msgs, {:ok, [], [], conn}, fn msg, {:ok, acc, tallies, conn} ->
       case encode_one(msg, conn) do
-        {:ok, data, conn} -> {:cont, {:ok, [acc, data], conn}}
+        {:ok, data, tally, conn} -> {:cont, {:ok, [acc, data], [tally | tallies], conn}}
         {:error, reason, conn} -> {:halt, {:error, reason, conn}}
       end
     end)
+    |> unwrap_encode()
   end
 
-  defp encode_all(msg, conn), do: encode_one(msg, conn)
+  defp encode_all(msg, conn) do
+    case encode_one(msg, conn) do
+      {:ok, data, tally, conn} -> {:ok, data, [tally], conn}
+      {:error, reason, conn} -> {:error, reason, conn}
+    end
+  end
+
+  defp unwrap_encode({:ok, data, tallies, conn}), do: {:ok, data, Enum.reverse(tallies), conn}
+  defp unwrap_encode(other), do: other
 
   defp encode_one({op, nil}, conn) when op in [:text, :binary, :ping, :pong],
     do: encode_one({op, <<>>}, conn)
@@ -663,7 +677,7 @@ defmodule MuroPlug.WebSocket.Connection do
   defp encode_one({op, data}, conn) when op in [:text, :binary] do
     case maybe_deflate(data, conn) do
       {:ok, data, rsv1?, conn} ->
-        {:ok, Frame.encode(op, data, rsv1: rsv1?), tally(conn, :send, op, data)}
+        {:ok, Frame.encode(op, data, rsv1: rsv1?), {op, data}, conn}
 
       {:error, reason, conn} ->
         {:error, reason, conn}
@@ -671,7 +685,11 @@ defmodule MuroPlug.WebSocket.Connection do
   end
 
   defp encode_one({op, data}, conn) when op in [:ping, :pong],
-    do: {:ok, Frame.encode(op, data), tally(conn, :send, op, data)}
+    do: {:ok, Frame.encode(op, data), {op, data}, conn}
+
+  defp commit_send(conn, tallies) do
+    Enum.reduce(tallies, conn, fn {op, data}, conn -> tally(conn, :send, op, data) end)
+  end
 
   defp maybe_deflate(data, %__MODULE__{compress: nil} = conn), do: {:ok, data, false, conn}
 

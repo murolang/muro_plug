@@ -97,7 +97,11 @@ defmodule MuroPlug.Telemetry do
     `WebSockAdapter.UpgradeError` do not take this path; they end the
     request span with `:stop` and `error: {:protocol, status}`.
 
-    Measurements: `:monotonic_time`, `:duration`.
+    Measurements: `:monotonic_time` and `:duration`. On HTTP/2, also
+    `:req_body_bytes` and `:resp_body_bytes`: DATA octets the session
+    had delivered and written when the worker failed. When that session
+    has written any response DATA, `:resp_body_bytes` is that total
+    rather than a smaller tally from before the failure.
 
     Metadata: the `:start` keys, plus `:kind` (`:error`, `:exit`, or
     `:throw`), `:exception` (the raised value), and `:stacktrace`.
@@ -217,9 +221,17 @@ defmodule MuroPlug.Telemetry do
           Exception.kind(),
           term(),
           Exception.stacktrace(),
-          :telemetry.event_metadata()
+          :telemetry.event_metadata(),
+          :telemetry.event_measurements()
         ) :: :ok
-  def span_exception(%__MODULE__{} = span, kind, reason, stacktrace, metadata \\ %{}) do
+  def span_exception(
+        %__MODULE__{} = span,
+        kind,
+        reason,
+        stacktrace,
+        metadata \\ %{},
+        measurements \\ %{}
+      ) do
     now = System.monotonic_time()
 
     metadata =
@@ -227,7 +239,12 @@ defmodule MuroPlug.Telemetry do
       |> Map.merge(metadata)
       |> Map.merge(%{kind: kind, exception: reason, stacktrace: stacktrace})
 
-    emit_end(span, :exception, %{monotonic_time: now, duration: now - span.start_time}, metadata)
+    measurements =
+      measurements
+      |> Map.put(:monotonic_time, now)
+      |> Map.put(:duration, now - span.start_time)
+
+    emit_end(span, :exception, measurements, metadata)
   end
 
   @doc false

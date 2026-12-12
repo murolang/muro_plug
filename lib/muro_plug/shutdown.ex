@@ -11,12 +11,29 @@ defmodule MuroPlug.Shutdown do
   # unread. `pending?/0` looks for it without consuming it, so the loop
   # still shuts the process down afterwards.
 
+  @pin {__MODULE__, :pin}
+
+  @doc false
+  # A test pins `pending?/0` for this process so the check in `serve/3`
+  # can be the one that first sees shutdown. Production leaves it unset.
+  def pin(fun) when is_function(fun, 0) do
+    Process.put(@pin, fun)
+    :ok
+  end
+
   @doc """
   True when this process's supervisor has delivered `{:EXIT, _, :shutdown}`
   and the gen_server loop has not handled it yet.
   """
   @spec pending?() :: boolean()
   def pending? do
+    case Process.get(@pin) do
+      fun when is_function(fun, 0) -> fun.()
+      _ -> mailbox_pending?()
+    end
+  end
+
+  defp mailbox_pending? do
     case Process.info(self(), :message_queue_len) do
       {:message_queue_len, n} when is_integer(n) and n > 0 -> parent_shutdown?()
       _ -> false

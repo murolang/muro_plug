@@ -74,6 +74,24 @@ defmodule MuroPlug.TelemetryTest do
     defp route(conn, _opts), do: send_resp(conn, 200, "ok")
   end
 
+  defmodule FailSock do
+    @behaviour WebSock
+
+    @impl true
+    def init(state), do: {:ok, state}
+
+    @impl true
+    def handle_in(_frame, state), do: {:ok, state}
+
+    @impl true
+    def handle_info(:push, state), do: {:push, {:text, "unsent"}, state}
+    def handle_info(:stop, state), do: {:stop, :normal, 1000, [{:text, "unsent"}], state}
+  end
+
+  defmodule DeadSend do
+    def send(_socket, _data), do: {:error, :closed}
+  end
+
   defmodule Sock do
     @behaviour WebSock
 
@@ -146,6 +164,14 @@ defmodule MuroPlug.TelemetryTest do
       {:ok, conn} = chunk(conn, "hi")
       _ = conn
       raise "after chunk"
+    end
+
+    # One DATA frame fits in a tiny stream window. The test then makes
+    # the rest of that same job fail with `{:error, :closed}`.
+    defp route(%{request_path: "/partial_closed"} = conn, opts) do
+      {MuroPlug.H2.Adapter, payload} = conn.adapter
+      send(opts[:test], {:partial, payload.session})
+      send_resp(conn, 200, String.duplicate("z", 64))
     end
 
     # A prefix of the body, then wait. The caller kills or closes the
@@ -531,13 +557,46 @@ defmodule MuroPlug.TelemetryTest do
 
       assert [
                {[:muro_plug, :request, :start], _start_meas, start_meta},
-               {[:muro_plug, :request, :exception], _meas, meta}
+               {[:muro_plug, :request, :exception], meas, meta}
              ] = await_events(filter, 2)
 
       assert meta.kind == :error
       assert %RuntimeError{message: "after chunk"} = meta.exception
       assert meta.telemetry_span_context == start_meta.telemetry_span_context
       assert meta.http_version == :"HTTP/2"
+      assert meas.req_body_bytes == 0
+      assert meas.resp_body_bytes == 2
+      quiet(filter)
+    end
+
+    test "a partial DATA write followed by {:error, :closed} reports the octets written" do
+      port = serve({H2App, test: self()})
+      filter = plug_filter(H2App)
+      # Stream window smaller than the body, so the first flush writes
+      # one DATA frame and leaves the rest of that job queued.
+      c = H2Raw.connect(port, settings: [{4, 8}])
+      c = %{c | auto_window: false}
+      c = H2Raw.headers(c, 1, H2Raw.get_fields("/partial_closed"), end_stream: true)
+      assert_receive {:partial, session}, 2_000
+      {payload, c} = await_h2_data(c)
+      written = byte_size(payload)
+      assert written < 64
+      assert written > 0
+
+      # The session is idle in its loop: the worker is blocked on the
+      # rest of the job. Half-closed local still accepts WINDOW_UPDATE
+      # and rejects another DATA send, so `fail_job/3` answers
+      # `{:error, :closed}` without cancelling the worker.
+      :sys.replace_state(session, fn {socket, %{conn: conn} = s} ->
+        streams = Map.update!(conn.streams, 1, &%{&1 | st: :ssHalfClosedLocal})
+        {socket, %{s | conn: %{conn | streams: streams}}}
+      end)
+
+      :ok = H2Raw.window_update(c, 1, 1_000)
+      %{stop: stop, stop_meas: meas} = pair!(await_events(filter, 2))
+      assert stop.status == 200
+      refute Map.has_key?(stop, :error)
+      assert meas.resp_body_bytes == written
       quiet(filter)
     end
 
@@ -605,6 +664,36 @@ defmodule MuroPlug.TelemetryTest do
       assert ws_stop.send_ping_frame_count == 0
       refute Map.has_key?(ws_stop_meta, :error)
       assert ws_stop.duration == ws_stop.monotonic_time - ws_start.monotonic_time
+      quiet(filter)
+    end
+
+    test "a failed data-frame write is absent from the socket span" do
+      filter = fn meta -> meta[:websock] == FailSock end
+      socket = dead_socket()
+
+      for msg <- [:push, :stop] do
+        conn =
+          FailSock
+          |> MuroPlug.WebSocket.Connection.new([])
+          |> Map.put(
+            :span,
+            Telemetry.start_span(:websocket, %{compress: false}, %{websock: FailSock})
+          )
+
+        assert {:close, _conn} = MuroPlug.WebSocket.Connection.handle_info(msg, socket, conn)
+
+        assert [
+                 {[:muro_plug, :websocket, :start], _, _},
+                 {[:muro_plug, :websocket, :stop], meas, meta}
+               ] = await_events(filter, 2)
+
+        assert meta.error == {:error, :closed}
+        assert meas.send_text_frame_count == 0
+        assert meas.send_text_frame_bytes == 0
+        assert meas.send_connection_close_frame_count == 0
+        assert meas.send_connection_close_frame_bytes == 0
+      end
+
       quiet(filter)
     end
 
@@ -688,6 +777,38 @@ defmodule MuroPlug.TelemetryTest do
       start_meas: start_meas,
       stop: stop_meta,
       stop_meas: stop_meas
+    }
+  end
+
+  defp await_h2_data(c) do
+    case H2Raw.next(c, 2_000) do
+      {{:data, _flags, 1, payload}, c} ->
+        {payload, c}
+
+      {{_type, _flags, _sid, _payload}, c} ->
+        await_h2_data(c)
+
+      {other, _c} ->
+        flunk("expected a DATA frame, got #{inspect(other)}")
+    end
+  end
+
+  defp dead_socket do
+    %ThousandIsland.Socket{
+      socket: :closed,
+      transport_module: DeadSend,
+      read_timeout: 0,
+      handshake_timeout: 0,
+      silent_terminate_on_error: true,
+      peername: {{127, 0, 0, 1}, 1},
+      span: %ThousandIsland.Telemetry{
+        span_name: :connection,
+        telemetry_span_context: make_ref(),
+        start_time: System.monotonic_time(),
+        start_metadata: %{},
+        handler: MuroPlug.Handler,
+        span_metadata: %{}
+      }
     }
   end
 

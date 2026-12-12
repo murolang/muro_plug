@@ -246,6 +246,9 @@ then writes 500). `MuroPlug.WebSocket.UpgradeError` and
 than 13), not with `:exception`.
 
 `:exception` measurements are `:monotonic_time` and `:duration`.
+On HTTP/2 they also include `:req_body_bytes` and `:resp_body_bytes`
+(DATA octets the session had delivered and written). When the session
+has written any response DATA, `:resp_body_bytes` is that total.
 Metadata adds `:kind` (`:error`, `:exit`, or `:throw`), `:exception`,
 and `:stacktrace`. The connection still writes its error response
 where it can. There is no `:stop` for that span.
