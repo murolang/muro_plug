@@ -32,6 +32,11 @@ defmodule MuroPlug.DrainTest do
   setup do
     parent = self()
     id = "muro-plug-drain-#{System.unique_integer([:positive])}"
+    # This module's tests run async and share `Hold`. Match this test's
+    # plug, including its pid, so another test's span is not collected
+    # here. A handler for every request in the suite would also keep
+    # `spans/1` from ever going quiet while the stress tests run.
+    plug = {Hold, test: parent}
 
     :ok =
       :telemetry.attach_many(
@@ -41,7 +46,9 @@ defmodule MuroPlug.DrainTest do
           [:muro_plug, :request, :stop],
           [:muro_plug, :request, :exception]
         ],
-        fn event, meas, meta, _ -> send(parent, {:tel, event, meas, meta}) end,
+        fn event, meas, meta, _ ->
+          if meta[:plug] == plug, do: send(parent, {:tel, event, meas, meta})
+        end,
         nil
       )
 
@@ -53,7 +60,7 @@ defmodule MuroPlug.DrainTest do
     {server, port} = start_server()
     s = connect(port)
     :ok = :gen_tcp.send(s, "GET /hold HTTP/1.1\r\nHost: h\r\n\r\n")
-    assert_receive {:hold, conn}
+    assert_receive {:hold, conn}, 2_000
     stopper = Task.async(fn -> Supervisor.stop(server, :normal, 5_000) end)
     assert :ok = await_shutdown(conn)
     send(conn, :go)
@@ -96,7 +103,10 @@ defmodule MuroPlug.DrainTest do
         "GET /hold HTTP/1.1\r\nHost: h\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n"
       )
 
-    assert_receive {:hold, conn}
+    # The default 100ms is not enough for accept and the Plug under a
+    # full async suite. The follow-up is still unserved: shutdown has
+    # not started, and `/next` is only the tail behind `/hold`.
+    assert_receive {:hold, conn}, 2_000
     refute_receive :next, 50
     stopper = Task.async(fn -> Supervisor.stop(server, :normal, 5_000) end)
     assert :ok = await_shutdown(conn)

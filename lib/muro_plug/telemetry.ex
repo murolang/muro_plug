@@ -163,6 +163,13 @@ defmodule MuroPlug.Telemetry do
     measurements = Map.put_new_lazy(measurements, :monotonic_time, &System.monotonic_time/0)
     context = make_ref()
     metadata = Map.put(metadata, :telemetry_span_context, context)
+
+    # Open only until emit_end. Recording ended spans would leave one
+    # entry per request in a keep-alive connection or an HTTP/2 session.
+    # start_span and emit_end run in the same process at every call site:
+    # the HTTP/1.1 handler, the HTTP/2 session (the worker only reports
+    # the ending), and the WebSocket connection after the upgrade.
+    Process.put({__MODULE__, :open, context}, true)
     :telemetry.execute([:muro_plug, name, :start], measurements, metadata)
 
     %__MODULE__{
@@ -275,15 +282,13 @@ defmodule MuroPlug.Telemetry do
     ]
   end
 
+  # `true` when this process still had the span open. A second end, or an
+  # end for a span this process did not open, finds nothing and is ignored.
   defp emit_end(%__MODULE__{} = span, event, measurements, metadata) do
-    key = {__MODULE__, span.context}
-
-    if Process.get(key) do
-      :ok
-    else
-      Process.put(key, true)
+    if Process.delete({__MODULE__, :open, span.context}) do
       :telemetry.execute([:muro_plug, span.name, event], measurements, metadata)
-      :ok
     end
+
+    :ok
   end
 end

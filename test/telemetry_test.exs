@@ -166,7 +166,9 @@ defmodule MuroPlug.TelemetryTest do
       :telemetry.attach(
         id,
         [:muro_plug, :request, :stop],
-        fn _event, meas, meta, _ -> send(parent, {:once, meas, meta}) end,
+        fn _event, meas, meta, _ ->
+          if meta[:plug] == {__MODULE__, []}, do: send(parent, {:once, meas, meta})
+        end,
         nil
       )
 
@@ -187,6 +189,35 @@ defmodule MuroPlug.TelemetryTest do
     assert meas.duration == meas.monotonic_time - 10
     assert meta.status == 200
     refute_receive {:once, _, _}, 50
+  end
+
+  test "ending many spans on one process does not grow the process dictionary" do
+    before = Enum.sort(Process.get())
+
+    for _ <- 1..200 do
+      span = Telemetry.start_span(:request, %{monotonic_time: 1}, %{})
+      assert Process.get({Telemetry, :open, span.context}) == true
+      :ok = Telemetry.stop_span(span, %{}, %{status: 204})
+      assert Process.get({Telemetry, :open, span.context}) == nil
+    end
+
+    assert Enum.sort(Process.get()) == before
+
+    # An HTTP/2 session has one open entry per stream, not one for
+    # the connection.
+    first = Telemetry.start_span(:request, %{}, %{})
+    second = Telemetry.start_span(:websocket, %{}, %{})
+    assert Process.get({Telemetry, :open, first.context}) == true
+    assert Process.get({Telemetry, :open, second.context}) == true
+
+    :ok = Telemetry.span_exception(second, :error, :boom, [])
+    assert Process.get({Telemetry, :open, second.context}) == nil
+    assert Process.get({Telemetry, :open, first.context}) == true
+
+    :ok = Telemetry.stop_span(first, %{}, %{status: 200})
+    :ok = Telemetry.stop_span(first, %{}, %{status: 500})
+    assert Process.get({Telemetry, :open, first.context}) == nil
+    assert Enum.sort(Process.get()) == before
   end
 
   test "Shutdown.pending? sees an ancestor :shutdown exit and ignores others" do
