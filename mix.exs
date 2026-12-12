@@ -41,6 +41,7 @@ defmodule MuroPlug.MixProject do
       {:muro, "~> 0.27.8"},
       {:thousand_island, "~> 1.0"},
       {:plug, "~> 1.16"},
+      {:telemetry, "~> 1.0"},
       {:websock, "~> 0.5"},
       {:phoenix, "~> 1.8", only: :test},
       {:websock_adapter, "~> 0.5", only: :test},

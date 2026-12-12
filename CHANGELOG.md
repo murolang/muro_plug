@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+* Emit `:telemetry` spans for HTTP requests and WebSocket connections:
+  `[:muro_plug, :request, :start]`, `:stop`, and `:exception`, and
+  `[:muro_plug, :websocket, :start]`, `:stop`, and `:exception`.
+  Measurements and metadata follow Bandit's shape under the
+  `[:muro_plug, ...]` prefix. See `MuroPlug.Telemetry`.
+* Drain HTTP/1.1 on server shutdown. A request already inside the Plug
+  finishes, and the response carries `connection: close` when shutdown
+  is pending as the headers are written. A later keep-alive or
+  pipelined request is not started. An idle keep-alive connection
+  closes without waiting for the idle timeout. A request that has not
+  entered the Plug is not answered. HTTP/2 GOAWAY and WebSocket close
+  1001 are unchanged.
+
 ## 0.2.4 - 2026-12-09
 
 * Vendored the HTTP/1.1 books from muro-http `6727eec`.

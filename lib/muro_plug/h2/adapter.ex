@@ -30,7 +30,7 @@ defmodule MuroPlug.H2.Adapter do
   @behaviour Plug.Conn.Adapter
 
   alias MuroPlug.H2.{Headers, Sem}
-  alias MuroPlug.HTTP
+  alias MuroPlug.{HTTP, Telemetry}
   alias ThousandIsland.Socket
 
   defstruct [
@@ -131,8 +131,12 @@ defmodule MuroPlug.H2.Adapter do
 
       _ ->
         case call(p, nil, {body, false}) do
-          :ok -> {:ok, nil, p}
-          {:error, reason} -> {:error, reason}
+          :ok ->
+            Telemetry.add_resp(IO.iodata_length(body))
+            {:ok, nil, p}
+
+          {:error, reason} ->
+            {:error, reason}
         end
     end
   end
@@ -180,9 +184,16 @@ defmodule MuroPlug.H2.Adapter do
         Process.put(@sent_key, true)
 
         case call(p, {:headers, block, false}, {data, last}) do
-          :ok when last -> {:ok, nil, %{p | ended: true}}
-          :ok -> send_rest(p, io, offset + byte_size(data), length - byte_size(data))
-          {:error, _} -> {:ok, nil, %{p | ended: true}}
+          :ok when last ->
+            Telemetry.add_resp(byte_size(data))
+            {:ok, nil, %{p | ended: true}}
+
+          :ok ->
+            Telemetry.add_resp(byte_size(data))
+            send_rest(p, io, offset + byte_size(data), length - byte_size(data))
+
+          {:error, _} ->
+            {:ok, nil, %{p | ended: true}}
         end
 
       :short ->
@@ -197,9 +208,16 @@ defmodule MuroPlug.H2.Adapter do
         last = byte_size(data) == left
 
         case call(p, nil, {data, last}) do
-          :ok when last -> {:ok, nil, %{p | ended: true}}
-          :ok -> send_rest(p, io, offset + byte_size(data), left - byte_size(data))
-          {:error, _} -> {:ok, nil, %{p | ended: true}}
+          :ok when last ->
+            Telemetry.add_resp(byte_size(data))
+            {:ok, nil, %{p | ended: true}}
+
+          :ok ->
+            Telemetry.add_resp(byte_size(data))
+            send_rest(p, io, offset + byte_size(data), left - byte_size(data))
+
+          {:error, _} ->
+            {:ok, nil, %{p | ended: true}}
         end
 
       :short ->
@@ -221,10 +239,24 @@ defmodule MuroPlug.H2.Adapter do
     Process.put(@sent_key, true)
 
     case call(p, headers, data) do
-      :ok -> {:ok, nil, %{p | ended: ended?(headers, data)}}
-      {:error, _} -> {:ok, nil, %{p | ended: true}}
+      :ok ->
+        # After the session has written the frames. A refused block
+        # sends an empty 500 through here with no body, and a failed
+        # write does not count.
+        count_written(data)
+        {:ok, nil, %{p | ended: ended?(headers, data)}}
+
+      {:error, _} ->
+        {:ok, nil, %{p | ended: true}}
     end
   end
+
+  defp count_written({body, _end}) do
+    n = IO.iodata_length(body)
+    if n > 0, do: Telemetry.add_resp(n), else: :ok
+  end
+
+  defp count_written(_data), do: :ok
 
   defp ended?({:headers, _, true}, _data), do: true
   defp ended?(_headers, {_, true}), do: true
