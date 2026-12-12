@@ -15,6 +15,7 @@ defmodule MuroPlug.WebSocket.Connection do
 
   require Logger
 
+  alias MuroPlug.Telemetry
   alias MuroPlug.WebSocket.{Frame, PerMessageDeflate}
   alias ThousandIsland.Socket
 
@@ -43,7 +44,12 @@ defmodule MuroPlug.WebSocket.Connection do
     # Octets of the current payload already accepted by `feed_utf8`.
     # The finished frame must not scan those bytes again.
     utf_fed: 0,
-    phase: :open
+    phase: :open,
+    # `{{:recv | :send, opcode}, {count, payload_bytes}}` for the
+    # WebSocket span's `:stop` measurements. `:close` is reported as
+    # `connection_close`.
+    counts: %{},
+    span: nil
   ]
 
   @type t :: %__MODULE__{}
@@ -186,7 +192,7 @@ defmodule MuroPlug.WebSocket.Connection do
 
   @doc "No client data for `timeout`: close with 1001. The socket closes after."
   def handle_timeout(socket, %__MODULE__{phase: :open} = conn) do
-    _ = Socket.send(socket, close_frame(1001))
+    conn = send_close(socket, conn, 1001)
     terminate(conn, :timeout)
   end
 
@@ -194,7 +200,7 @@ defmodule MuroPlug.WebSocket.Connection do
 
   @doc "The server is shutting down: close with 1001."
   def handle_shutdown(socket, %__MODULE__{phase: :open} = conn) do
-    _ = Socket.send(socket, close_frame(1001))
+    conn = send_close(socket, conn, 1001)
     terminate(conn, :shutdown)
   end
 
@@ -304,32 +310,38 @@ defmodule MuroPlug.WebSocket.Connection do
 
   defp utf_partial?(_op, _rsv1, _conn), do: false
 
+  # Count the finished frame, then dispatch. Partial assembly calls
+  # this once, with the unmasked payload, when the frame is complete.
+  defp frame({_fin, op, data, _rsv1} = frame, socket, conn) do
+    do_frame(frame, socket, tally(conn, :recv, op, data))
+  end
+
   # After the server's close only the client's close matters (§5.5.1).
-  defp frame({_fin, :close, _, _}, _socket, %__MODULE__{phase: :closing} = conn),
+  defp do_frame({_fin, :close, _, _}, _socket, %__MODULE__{phase: :closing} = conn),
     do: {:close, conn}
 
-  defp frame(_frame, _socket, %__MODULE__{phase: :closing} = conn), do: {:continue, conn}
+  defp do_frame(_frame, _socket, %__MODULE__{phase: :closing} = conn), do: {:continue, conn}
 
   # RSV1 is only legal on the first frame of a data message, and only
   # when permessage-deflate was negotiated (RFC 7692 §7.2.3).
-  defp frame({_fin, op, _data, true}, socket, conn)
+  defp do_frame({_fin, op, _data, true}, socket, conn)
        when op in [:continuation, :close, :ping, :pong] or is_nil(conn.compress),
        do: fail(1002, :reserved_bits, socket, conn)
 
-  defp frame({_fin, op, _, _}, socket, %__MODULE__{frag: {_, _, _, _, _}} = conn)
+  defp do_frame({_fin, op, _, _}, socket, %__MODULE__{frag: {_, _, _, _, _}} = conn)
        when op in [:text, :binary],
        do: fail(1002, :data_frame_mid_message, socket, conn)
 
-  defp frame({true, op, data, rsv1}, socket, conn) when op in [:text, :binary],
+  defp do_frame({true, op, data, rsv1}, socket, conn) when op in [:text, :binary],
     do: message(op, data, rsv1, socket, conn)
 
-  defp frame({false, op, data, rsv1}, socket, conn) when op in [:text, :binary],
+  defp do_frame({false, op, data, rsv1}, socket, conn) when op in [:text, :binary],
     do: fragment(op, data, rsv1, socket, conn)
 
-  defp frame({_fin, :continuation, _, _}, socket, %__MODULE__{frag: nil} = conn),
+  defp do_frame({_fin, :continuation, _, _}, socket, %__MODULE__{frag: nil} = conn),
     do: fail(1002, :unexpected_continuation, socket, conn)
 
-  defp frame(
+  defp do_frame(
          {fin, :continuation, data, _rsv1},
          socket,
          %__MODULE__{frag: {op, chunks, n, size, rsv1}} = conn
@@ -359,20 +371,20 @@ defmodule MuroPlug.WebSocket.Connection do
     end
   end
 
-  defp frame({_fin, :ping, data, _}, socket, conn) do
+  defp do_frame({_fin, :ping, data, _}, socket, conn) do
     case Socket.send(socket, Frame.encode(:pong, data)) do
-      :ok -> control(:ping, data, socket, conn)
+      :ok -> control(:ping, data, socket, tally(conn, :send, :pong, data))
       {:error, reason} -> {:close, terminate(conn, {:error, reason})}
     end
   end
 
-  defp frame({_fin, :pong, data, _}, socket, conn), do: control(:pong, data, socket, conn)
+  defp do_frame({_fin, :pong, data, _}, socket, conn), do: control(:pong, data, socket, conn)
 
   # The client's close: echo its code (§5.5.1), then drop the socket.
-  defp frame({_fin, :close, payload, _}, socket, conn) do
+  defp do_frame({_fin, :close, payload, _}, socket, conn) do
     case Frame.close_payload(payload, conn.utf8) do
       {:ok, code, _reason} ->
-        _ = Socket.send(socket, if(code, do: close_frame(code), else: Frame.encode(:close, <<>>)))
+        conn = send_close(socket, conn, if(code, do: code, else: :empty))
         {:close, terminate(conn, :remote)}
 
       {:error, code, reason} ->
@@ -533,7 +545,7 @@ defmodule MuroPlug.WebSocket.Connection do
 
   # Fail the connection (§7.1.7): a close frame with `code`, then drop it.
   defp fail(code, reason, socket, conn) do
-    _ = Socket.send(socket, close_frame(code))
+    conn = send_close(socket, conn, code)
     {:close, terminate(%{conn | phase: :closed}, {:error, reason})}
   end
 
@@ -569,12 +581,14 @@ defmodule MuroPlug.WebSocket.Connection do
   defp result({:ok, other}, socket, conn) do
     error = {:bad_return, other}
     Logger.error("MuroPlug: #{inspect(conn.handler)} returned #{inspect(other)}")
-    _ = Socket.send(socket, close_frame(1011))
+    conn = send_close(socket, conn, 1011)
     {:close, terminate(%{conn | phase: :closed}, {:error, error})}
   end
 
   defp result({:raised, kind, reason, stack}, socket, conn) do
     Logger.error(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
+    # The span ends as an exception, not a stop. `terminate/2` sees no span.
+    conn = exception_span(conn, kind, reason, stack)
     _ = Socket.send(socket, close_frame(1011))
     {:close, terminate(%{conn | phase: :closed}, {:error, reason})}
   end
@@ -588,7 +602,7 @@ defmodule MuroPlug.WebSocket.Connection do
         end
 
       {:error, reason, conn} ->
-        _ = Socket.send(socket, close_frame(1011))
+        conn = send_close(socket, conn, 1011)
         {:close, terminate(%{conn | phase: :closed}, {:error, reason})}
     end
   end
@@ -598,9 +612,12 @@ defmodule MuroPlug.WebSocket.Connection do
   # Compress first (while the :zlib streams are still open), then close
   # them in terminate/2.
   defp stop(reason, detail, msgs, socket, conn) do
+    close_reason = if reason == :normal, do: :normal, else: {:error, reason}
+
     case encode_all(msgs, conn) do
       {:ok, data, conn} ->
-        conn = terminate(conn, if(reason == :normal, do: :normal, else: {:error, reason}))
+        conn = tally_close(conn, detail)
+        conn = terminate(conn, close_reason)
 
         case Socket.send(socket, [data, close_frame(detail)]) do
           :ok ->
@@ -612,7 +629,8 @@ defmodule MuroPlug.WebSocket.Connection do
         end
 
       {:error, _reason, conn} ->
-        conn = terminate(conn, if(reason == :normal, do: :normal, else: {:error, reason}))
+        conn = tally_close(conn, detail)
+        conn = terminate(conn, close_reason)
 
         case Socket.send(socket, close_frame(detail)) do
           :ok ->
@@ -647,13 +665,16 @@ defmodule MuroPlug.WebSocket.Connection do
 
   defp encode_one({op, data}, conn) when op in [:text, :binary] do
     case maybe_deflate(data, conn) do
-      {:ok, data, rsv1?, conn} -> {:ok, Frame.encode(op, data, rsv1: rsv1?), conn}
-      {:error, reason, conn} -> {:error, reason, conn}
+      {:ok, data, rsv1?, conn} ->
+        {:ok, Frame.encode(op, data, rsv1: rsv1?), tally(conn, :send, op, data)}
+
+      {:error, reason, conn} ->
+        {:error, reason, conn}
     end
   end
 
   defp encode_one({op, data}, conn) when op in [:ping, :pong],
-    do: {:ok, Frame.encode(op, data), conn}
+    do: {:ok, Frame.encode(op, data), tally(conn, :send, op, data)}
 
   defp maybe_deflate(data, %__MODULE__{compress: nil} = conn), do: {:ok, data, false, conn}
 
@@ -664,12 +685,13 @@ defmodule MuroPlug.WebSocket.Connection do
     end
   end
 
+  defp close_frame(:empty), do: Frame.encode(:close, <<>>)
   defp close_frame(code) when is_integer(code), do: Frame.encode(:close, <<code::16>>)
   defp close_frame({code, nil}), do: close_frame(code)
   defp close_frame({code, reason}), do: Frame.encode(:close, [<<code::16>>, reason])
 
   defp terminate(conn, reason) do
-    conn = close_compress(conn)
+    conn = conn |> close_compress() |> end_span(reason)
 
     if conn.terminate? do
       try do
@@ -692,4 +714,47 @@ defmodule MuroPlug.WebSocket.Connection do
 
   defp closed_phase(%__MODULE__{phase: :open}), do: :closed
   defp closed_phase(%__MODULE__{phase: phase}), do: phase
+
+  defp tally(conn, dir, op, data) do
+    counts = conn.counts || %{}
+    n = IO.iodata_length(data)
+    {c, b} = Map.get(counts, {dir, op}, {0, 0})
+    %{conn | counts: Map.put(counts, {dir, op}, {c + 1, b + n})}
+  end
+
+  # The close payload is the status code (2 octets) plus the reason,
+  # not the frame header. `:empty` is a close with no code.
+  defp send_close(socket, conn, spec) do
+    _ = Socket.send(socket, close_frame(spec))
+    tally_close(conn, spec)
+  end
+
+  defp tally_close(conn, :empty), do: tally(conn, :send, :close, <<>>)
+  defp tally_close(conn, code) when is_integer(code), do: tally(conn, :send, :close, <<0::16>>)
+
+  defp tally_close(conn, {code, nil}) when is_integer(code),
+    do: tally(conn, :send, :close, <<0::16>>)
+
+  defp tally_close(conn, {code, reason}) when is_integer(code),
+    do: tally(conn, :send, :close, [<<code::16>>, reason])
+
+  defp exception_span(%{span: nil} = conn, _kind, _reason, _stack), do: conn
+
+  defp exception_span(%{span: span} = conn, kind, reason, stack) do
+    Telemetry.span_exception(span, kind, reason, stack)
+    %{conn | span: nil}
+  end
+
+  defp end_span(%{span: nil} = conn, _reason), do: conn
+
+  defp end_span(%{span: span} = conn, reason) do
+    meta =
+      case reason do
+        {:error, _} = error -> %{error: error}
+        _ -> %{}
+      end
+
+    Telemetry.stop_span(span, Telemetry.websocket_measurements(conn.counts || %{}), meta)
+    %{conn | span: nil}
+  end
 end

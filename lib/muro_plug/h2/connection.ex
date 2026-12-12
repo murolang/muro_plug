@@ -28,6 +28,8 @@ defmodule MuroPlug.H2.Connection do
   #   * `{:request, req}` a request's headers are complete
   #   * `{:body, sid, {:data, bin} | :eof | {:error, :too_large}}`
   #   * `{:cancel, sid}` the stream is over; stop its handler
+  #   * `{:rejected, sid, status}` the connection answered a request
+  #     itself (CONNECT is 501) and no worker runs
   #   * `{:reply, from, :ok | {:error, :closed}}` an answer to a
   #     `respond/5` call, to send once the bytes are written
 
@@ -1279,7 +1281,11 @@ defmodule MuroPlug.H2.Connection do
   defp goaway(c, _code), do: c
 
   # A response of the connection's own: a status and no body.
+  # `{:rejected, sid, status}` is how the session hears about it. The
+  # pure connection does not emit telemetry itself.
   defp reject(c, s, status) do
+    c = event(c, {:rejected, s.id, status})
+
     block =
       Headers.encode([
         {":status", Integer.to_string(status)},

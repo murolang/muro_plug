@@ -201,6 +201,109 @@ dependency already) is what applications call.
   or already-read body still upgrades. A server shutdown
   closes open WebSockets with 1001.
 
+## Telemetry
+
+`MuroPlug.Telemetry` documents every event. With no handler attached,
+`:telemetry.execute/3` returns after the handler-table lookup and runs
+no user code. A span that emitted `:start` ends with exactly one of
+`:stop` or `:exception`.
+
+`[:muro_plug, :request, *]` is one HTTP/1.0, HTTP/1.1, or HTTP/2
+request. `:start` measurements: `:monotonic_time` (native time when
+the request's first byte was received; the event itself is emitted
+when the request is runnable, or when it fails). `:start` metadata:
+`:telemetry_span_context`, `:connection_telemetry_span_context` (the
+Thousand Island connection span, when the socket has one), `:conn`
+(absent when the request was rejected before a conn could be built),
+`:plug` (`{module, opts}`), `:http_version` (`:"HTTP/1.0"`,
+`:"HTTP/1.1"`, or `:"HTTP/2"`).
+
+`:stop` measurements add `:duration` (native time since `:start`'s
+`:monotonic_time`), `:req_body_bytes`, and `:resp_body_bytes`. Request
+body octets are the buffered body, or the streamed prefix plus what
+`read_req_body/2` pulled. On HTTP/2 they are DATA payload octets
+delivered to the stream before the span ended. Response body octets
+are what was written, not the status line, headers, or chunk framing.
+`HEAD` and a bodyless status count `0`. `:stop` metadata is the
+`:start` metadata plus `:conn` when one exists (its status is the
+response status), `:status`, and `:error` when the span did not finish
+as a normal response: `{:protocol, status}` for a rejection the book
+or the HTTP/2 connection answered (including `400`, `413`, `414`,
+`417`, `431`, `501`, and an HTTP/2 `CONNECT`), `:closed` for a peer
+disconnect, a failed write, or an HTTP/2 worker killed because the
+stream or connection ended, `:timeout` for a read timeout, `:shutdown`
+for a request abandoned because the server is shutting down, and
+`:unsent` when the Plug returned without a response (the connection
+then writes 500).
+
+`:exception` measurements are `:monotonic_time` and `:duration`.
+Metadata adds `:kind` (`:error`, `:exit`, or `:throw`), `:exception`,
+and `:stacktrace`. The connection still writes its error response
+where it can. There is no `:stop` for that span.
+
+`[:muro_plug, :websocket, *]` is one upgraded connection, after the
+opening request span has stopped (status 101, `:resp_body_bytes` 0).
+`:start` measurements: `:monotonic_time`, `:compress` (`true` when
+`permessage-deflate` was negotiated). Metadata:
+`:telemetry_span_context`, `:connection_telemetry_span_context` when
+the socket has one, `:origin_telemetry_span_context` (the request
+span), `:websock` (the WebSock module). `:stop` adds `:duration` and
+the frame counters `:recv_text_frame_count`, `:recv_text_frame_bytes`,
+`:recv_binary_frame_count`, `:recv_binary_frame_bytes`,
+`:recv_ping_frame_count`, `:recv_ping_frame_bytes`,
+`:recv_pong_frame_count`, `:recv_pong_frame_bytes`,
+`:recv_connection_close_frame_count`,
+`:recv_connection_close_frame_bytes`,
+`:recv_continuation_frame_count`, `:recv_continuation_frame_bytes`,
+and the same twelve `:send_*` keys. Every key is present; a counter
+with no frames is `0`. Counts are frames. Byte measurements are the
+frame payload, the compressed payload when `permessage-deflate` is in
+use. A close payload of a status code is 2 octets. `:error` is set to
+the `{:error, reason}` passed to `WebSock.terminate/2` when the
+connection ended from a socket or protocol error. A clean close, a
+client close, a shutdown 1001, and an idle timeout do not set it.
+`:exception` is a WebSock callback that raised, threw, or exited
+(`:monotonic_time`, `:duration`, plus `:kind`, `:exception`,
+`:stacktrace`). The connection still closes with 1011. A raise inside
+`WebSock.terminate/2` is logged and does not replace the ending
+already chosen for the span.
+
+## HTTP/1.1 draining
+
+Thousand Island shuts a listener down by stopping the listen socket
+first, then the connection processes. Each connection traps exits.
+`handle_shutdown/2` runs from that process's `terminate/2`, and the
+socket is closed as soon as the callback returns, so this is the last
+chance to write. The wait is the listener's `:shutdown_timeout`
+(`:thousand_island_options`, default 15 seconds). A connection that
+outlives it is killed and does not run `handle_shutdown/2`.
+
+What this implementation guarantees, while the process is still alive:
+
+* A request whose Plug has been entered runs to completion and its
+  response is written. The shutdown exit stays in the mailbox until
+  that socket callback returns, so the Plug is not cancelled.
+* If that exit is already waiting when the response headers are
+  built, the response carries `connection: close`. Headers that were
+  sent earlier are not rewritten. The socket still closes afterwards.
+* After that response the connection does not start another request.
+  A keep-alive request and a pipelined request already in the buffer
+  are both left unserved, including one whose bytes are complete.
+* An idle keep-alive connection is blocked in the socket receive, so
+  the exit is handled at once and the socket closes without waiting
+  out `:idle_timeout`.
+* A request that has not entered the Plug is not answered and nothing
+  is written for it. That covers headers still arriving, a body still
+  arriving, and the pipelined tail above. Writing a status onto a
+  request the client is still sending would desynchronize that client.
+  If the first byte was already accepted as HTTP/1, the request span
+  ends with `:error` set to `:shutdown`.
+
+HTTP/2 is unchanged: `MuroPlug.H2.Session.handle_shutdown/2` writes
+GOAWAY and the socket then closes, and a stream still running ends
+its request span with `:error` set to `:closed`. A WebSocket still
+closes with status 1001.
+
 ## How it fits together
 
 ```
@@ -436,6 +539,13 @@ certificates, DER `:cert`/`:key`, option errors, a `Plug.Router` app
 through `:httpc` over HTTPS, and Phoenix endpoints with `https:` alone
 and `http:` + `https:` together, with `server_info/2` for each.
 `openssl` must be on the `PATH` for `mix test`.
+
+`test/telemetry_test.exs` attaches handlers and checks the request
+and WebSocket spans (keep-alive, chunked, `send_file`, a streamed
+body, HTTP/2, a raising Plug, a client disconnect, protocol
+rejections, timeouts). `test/drain_test.exs` stops the listener while
+a request is in flight, while a keep-alive connection is idle, and
+with a pipelined follow-up.
 
 `test/websocket_test.exs` runs every WebSocket test over real TCP
 (`ws://`) and real TLS (`wss://`) sockets with a raw frame client:

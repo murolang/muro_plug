@@ -17,6 +17,7 @@ defmodule MuroPlug.H2.Session do
   #   * an idle timer closes a connection with no traffic and no streams.
 
   alias MuroPlug.H2.{Connection, Worker}
+  alias MuroPlug.Telemetry
   alias ThousandIsland.Socket
 
   defstruct [
@@ -30,7 +31,10 @@ defmodule MuroPlug.H2.Session do
     :timer,
     :seen,
     workers: %{},
-    sids: %{}
+    sids: %{},
+    # `%{pid => %{span: span, req: octets}}`. The session emits the
+    # request span's one ending. The worker only reports it.
+    spans: %{}
   ]
 
   @type t :: %__MODULE__{}
@@ -76,7 +80,18 @@ defmodule MuroPlug.H2.Session do
   def handle_info({:muro_h2, :reset, sid, code}, socket, s),
     do: noreply(socket, %{s | conn: Connection.reset(s.conn, sid, code)})
 
+  def handle_info({:muro_h2, :span_stop, pid, report}, _socket, s),
+    do: {:noreply, finish_span(s, pid, {:stop, report})}
+
+  def handle_info({:muro_h2, :span_exception, pid, kind, reason, stack, meta}, _socket, s),
+    do: {:noreply, finish_span(s, pid, {:exception, kind, reason, stack, meta})}
+
   def handle_info({:EXIT, pid, reason}, socket, s) do
+    # A stop or exception message is ahead of this exit in the mailbox
+    # and has already popped the span. An exit with the span still
+    # stored means the worker was killed or crashed without reporting.
+    s = finish_span(s, pid, exit_ending(reason))
+
     case Map.pop(s.sids, pid) do
       {nil, _} ->
         {:noreply, s}
@@ -105,12 +120,17 @@ defmodule MuroPlug.H2.Session do
   @spec handle_shutdown(Socket.t(), t()) :: :ok
   def handle_shutdown(socket, %__MODULE__{} = s) do
     _ = flush(socket, %{s | conn: Connection.shutdown(s.conn)})
+    # The socket closes as soon as this returns. End spans here: a
+    # report already queued is used, and a worker still in its Plug
+    # is :closed. GOAWAY itself is unchanged.
+    _ = s |> absorb_span_reports() |> close_open_spans()
     :ok
   end
 
-  @doc "The connection is over: stop the workers."
+  @doc "The connection is over: end any open request span, then stop the workers."
   @spec terminate(t()) :: :ok
-  def terminate(%__MODULE__{workers: workers}) do
+  def terminate(%__MODULE__{workers: workers} = s) do
+    _ = s |> absorb_span_reports() |> close_open_spans()
     for {_sid, pid} <- workers, do: Process.exit(pid, {:shutdown, :closed})
     :ok
   end
@@ -206,23 +226,62 @@ defmodule MuroPlug.H2.Session do
   end
 
   defp event({:request, req}, s) do
-    pid =
-      Worker.start(%{
-        req: req,
-        plug: s.plug,
-        scheme: s.scheme,
-        peer: s.peer,
-        sock: s.sock,
-        session: self(),
-        socket: s.socket
-      })
+    args = %{
+      req: req,
+      plug: s.plug,
+      scheme: s.scheme,
+      peer: s.peer,
+      sock: s.sock,
+      session: self(),
+      socket: s.socket
+    }
 
-    %{s | workers: Map.put(s.workers, req.sid, pid), sids: Map.put(s.sids, pid, req.sid)}
+    # The child blocks until `:muro_h2_go`, so the span is stored
+    # before the Plug can finish. A body message that races ahead of
+    # `:go` stays queued for the worker's selective receive.
+    pid =
+      spawn_link(fn ->
+        receive do
+          {:muro_h2_go, run_args} -> Worker.run(run_args)
+        end
+      end)
+
+    conn = Worker.open(pid, args)
+
+    span =
+      Telemetry.start_span(:request, %{}, request_meta(s, %{conn: conn}))
+
+    send(pid, {:muro_h2_go, Map.put(args, :conn, conn)})
+
+    %{
+      s
+      | workers: Map.put(s.workers, req.sid, pid),
+        sids: Map.put(s.sids, pid, req.sid),
+        spans: Map.put(s.spans, pid, %{span: span, req: 0})
+    }
+  end
+
+  # CONNECT, which the connection answers with 501 and no worker.
+  defp event({:rejected, _sid, status}, s) do
+    span = Telemetry.start_span(:request, %{}, request_meta(s, %{}))
+
+    Telemetry.stop_span(span, %{req_body_bytes: 0, resp_body_bytes: 0}, %{
+      status: status,
+      error: {:protocol, status}
+    })
+
+    s
   end
 
   defp event({:body, sid, msg}, s) do
-    with pid when is_pid(pid) <- Map.get(s.workers, sid), do: send(pid, {:muro_h2_body, sid, msg})
-    s
+    case Map.get(s.workers, sid) do
+      pid when is_pid(pid) ->
+        send(pid, {:muro_h2_body, sid, msg})
+        count_req(s, pid, msg)
+
+      _ ->
+        s
+    end
   end
 
   defp event({:cancel, sid}, s) do
@@ -230,6 +289,103 @@ defmodule MuroPlug.H2.Session do
          do: Process.exit(pid, {:shutdown, :stream_reset})
 
     s
+  end
+
+  defp count_req(s, pid, {:data, data}) when is_binary(data) do
+    case s.spans do
+      %{^pid => info} ->
+        %{s | spans: Map.put(s.spans, pid, %{info | req: info.req + byte_size(data)})}
+
+      _ ->
+        s
+    end
+  end
+
+  defp count_req(s, _pid, _msg), do: s
+
+  defp request_meta(s, extra) do
+    meta =
+      case Telemetry.connection_context(s.socket) do
+        nil -> %{plug: s.plug, http_version: :"HTTP/2"}
+        ctx -> %{plug: s.plug, http_version: :"HTTP/2", connection_telemetry_span_context: ctx}
+      end
+
+    Map.merge(meta, extra)
+  end
+
+  defp finish_span(s, pid, ending) do
+    case Map.pop(s.spans, pid) do
+      {nil, _} ->
+        s
+
+      {info, spans} ->
+        emit_saved(info, ending)
+        %{s | spans: spans}
+    end
+  end
+
+  defp emit_saved(info, {:stop, report}) do
+    conn = report[:conn]
+
+    meta =
+      %{}
+      |> put_conn(conn)
+      |> put_status(conn)
+      |> put_error(report[:error])
+
+    Telemetry.stop_span(
+      info.span,
+      %{
+        req_body_bytes: info.req,
+        resp_body_bytes: report[:resp_body_bytes] || 0
+      },
+      meta
+    )
+  end
+
+  defp emit_saved(info, {:exception, kind, reason, stack, meta}) do
+    Telemetry.span_exception(info.span, kind, reason, stack, put_conn(%{}, meta[:conn]))
+  end
+
+  defp put_conn(meta, %Plug.Conn{} = conn), do: Map.put(meta, :conn, conn)
+  defp put_conn(meta, _), do: meta
+
+  defp put_status(meta, %Plug.Conn{status: status}) when is_integer(status),
+    do: Map.put(meta, :status, status)
+
+  defp put_status(meta, _), do: meta
+
+  defp put_error(meta, nil), do: meta
+  defp put_error(meta, error), do: Map.put(meta, :error, error)
+
+  # `:normal` with the span still stored did not report. End it as a
+  # stop so the span cannot stay open. A shutdown kill is the stream
+  # or the connection ending. Anything else is a crash.
+  defp exit_ending(:normal), do: {:stop, %{resp_body_bytes: 0}}
+  defp exit_ending(:shutdown), do: {:stop, %{error: :closed, resp_body_bytes: 0}}
+  defp exit_ending({:shutdown, _}), do: {:stop, %{error: :closed, resp_body_bytes: 0}}
+  defp exit_ending(reason), do: {:exception, :exit, reason, [], %{}}
+
+  defp absorb_span_reports(s) do
+    receive do
+      {:muro_h2, :span_stop, pid, report} ->
+        s |> finish_span(pid, {:stop, report}) |> absorb_span_reports()
+
+      {:muro_h2, :span_exception, pid, kind, reason, stack, meta} ->
+        s |> finish_span(pid, {:exception, kind, reason, stack, meta}) |> absorb_span_reports()
+    after
+      0 -> s
+    end
+  end
+
+  defp close_open_spans(%{spans: spans} = s) do
+    Enum.each(spans, fn {_pid, info} ->
+      Telemetry.stop_span(info.span, %{req_body_bytes: info.req, resp_body_bytes: 0}, %{
+        error: :closed
+      })
+    end)
+
+    %{s | spans: %{}}
   end
 
   ## The idle timer

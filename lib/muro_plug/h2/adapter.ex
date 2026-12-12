@@ -30,7 +30,7 @@ defmodule MuroPlug.H2.Adapter do
   @behaviour Plug.Conn.Adapter
 
   alias MuroPlug.H2.{Headers, Sem}
-  alias MuroPlug.HTTP
+  alias MuroPlug.{HTTP, Telemetry}
   alias ThousandIsland.Socket
 
   defstruct [
@@ -69,6 +69,7 @@ defmodule MuroPlug.H2.Adapter do
   def send_resp(%__MODULE__{} = p, status, headers, body) do
     size = IO.iodata_length(body)
     bodyless = bodyless?(status)
+    if not (bodyless or p.head), do: Telemetry.add_resp(size)
     length = if status in 100..199 or status in [204, 304], do: [], else: [content_length(size)]
 
     case block(status, headers, length) do
@@ -131,8 +132,12 @@ defmodule MuroPlug.H2.Adapter do
 
       _ ->
         case call(p, nil, {body, false}) do
-          :ok -> {:ok, nil, p}
-          {:error, reason} -> {:error, reason}
+          :ok ->
+            Telemetry.add_resp(IO.iodata_length(body))
+            {:ok, nil, p}
+
+          {:error, reason} ->
+            {:error, reason}
         end
     end
   end
@@ -180,9 +185,16 @@ defmodule MuroPlug.H2.Adapter do
         Process.put(@sent_key, true)
 
         case call(p, {:headers, block, false}, {data, last}) do
-          :ok when last -> {:ok, nil, %{p | ended: true}}
-          :ok -> send_rest(p, io, offset + byte_size(data), length - byte_size(data))
-          {:error, _} -> {:ok, nil, %{p | ended: true}}
+          :ok when last ->
+            Telemetry.add_resp(byte_size(data))
+            {:ok, nil, %{p | ended: true}}
+
+          :ok ->
+            Telemetry.add_resp(byte_size(data))
+            send_rest(p, io, offset + byte_size(data), length - byte_size(data))
+
+          {:error, _} ->
+            {:ok, nil, %{p | ended: true}}
         end
 
       :short ->
@@ -197,9 +209,16 @@ defmodule MuroPlug.H2.Adapter do
         last = byte_size(data) == left
 
         case call(p, nil, {data, last}) do
-          :ok when last -> {:ok, nil, %{p | ended: true}}
-          :ok -> send_rest(p, io, offset + byte_size(data), left - byte_size(data))
-          {:error, _} -> {:ok, nil, %{p | ended: true}}
+          :ok when last ->
+            Telemetry.add_resp(byte_size(data))
+            {:ok, nil, %{p | ended: true}}
+
+          :ok ->
+            Telemetry.add_resp(byte_size(data))
+            send_rest(p, io, offset + byte_size(data), left - byte_size(data))
+
+          {:error, _} ->
+            {:ok, nil, %{p | ended: true}}
         end
 
       :short ->

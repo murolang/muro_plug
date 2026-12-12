@@ -8,12 +8,16 @@ defmodule MuroPlug.H2.Worker do
   require Logger
 
   alias MuroPlug.H2.Adapter
+  alias MuroPlug.Telemetry
 
-  @doc "Start the worker for `req` (a `{:request, req}` event of the connection)."
-  @spec start(map()) :: pid()
-  def start(%{} = args), do: spawn_link(fn -> run(args) end)
+  @doc """
+  The `Plug.Conn` for `args`, owned by `pid`.
 
-  defp run(%{req: req, plug: {mod, opts}} = args) do
+  Called in the session process before the worker runs, so the request
+  span can carry the conn from the moment it starts.
+  """
+  @spec open(pid(), map()) :: Plug.Conn.t()
+  def open(pid, %{req: req} = args) when is_pid(pid) do
     payload = %Adapter{
       session: args.session,
       sid: req.sid,
@@ -25,12 +29,55 @@ defmodule MuroPlug.H2.Worker do
       body: if(req.end_stream, do: :done, else: :open)
     }
 
-    conn = build_conn(payload, req, args)
+    build_conn(payload, req, args, pid)
+  end
 
-    case call(conn, mod, opts) do
-      {:ok, conn} -> finish(conn, payload)
-      {:raised, kind, reason, stack} -> failed(payload, kind, reason, stack)
+  @doc "Run the Plug for a conn the session already built. Reports the span back."
+  @spec run(map()) :: :ok
+  def run(%{conn: conn, plug: {mod, opts}, session: session}) do
+    Telemetry.reset_bytes()
+
+    try do
+      case call(conn, mod, opts) do
+        {:ok, conn} ->
+          unsent = conn.state in [:unset, :upgraded]
+          conn = finish(conn, payload(conn))
+          report = stop_report(conn)
+          report = if unsent, do: Map.put(report, :error, :unsent), else: report
+          send(session, {:muro_h2, :span_stop, self(), report})
+
+        {:raised, kind, reason, stack} ->
+          {kind, reason, stack} = unwrap(kind, reason, stack)
+          failed(payload(conn), kind, reason, stack)
+
+          send(
+            session,
+            {:muro_h2, :span_exception, self(), kind, reason, stack, %{conn: conn}}
+          )
+      end
+    catch
+      kind, reason ->
+        {kind, reason, stack} = unwrap(kind, reason, __STACKTRACE__)
+
+        send(
+          session,
+          {:muro_h2, :span_exception, self(), kind, reason, stack, %{conn: conn}}
+        )
+
+        :erlang.raise(kind, reason, stack)
     end
+
+    :ok
+  end
+
+  defp payload(%Plug.Conn{adapter: {Adapter, payload}}), do: payload
+
+  defp stop_report(%Plug.Conn{} = conn) do
+    %{conn: conn, resp_body_bytes: Telemetry.resp_bytes()}
+  end
+
+  defp stop_report(_other) do
+    %{resp_body_bytes: Telemetry.resp_bytes()}
   end
 
   defp call(conn, mod, opts) do
@@ -40,32 +87,43 @@ defmodule MuroPlug.H2.Worker do
   end
 
   # The Plug returned. An unsent response is sent, a chunked one ends.
+  # The conn that comes back is the one the span's `:stop` carries.
   defp finish(%Plug.Conn{state: :set} = conn, payload),
     do: conn |> Plug.Conn.send_resp() |> finish(payload)
 
-  defp finish(%Plug.Conn{state: :chunked, adapter: {Adapter, p}}, _payload) do
+  defp finish(%Plug.Conn{state: :chunked, adapter: {Adapter, p}} = conn, _payload) do
     _ = Adapter.finish_chunked(p)
     flush_sent()
+    conn
   end
 
-  defp finish(%Plug.Conn{state: :sent}, _payload), do: flush_sent()
+  defp finish(%Plug.Conn{state: :sent} = conn, _payload) do
+    flush_sent()
+    conn
+  end
 
-  defp finish(%Plug.Conn{state: :file}, _payload), do: flush_sent()
+  defp finish(%Plug.Conn{state: :file} = conn, _payload) do
+    flush_sent()
+    conn
+  end
 
-  defp finish(%Plug.Conn{state: :upgraded}, payload) do
+  defp finish(%Plug.Conn{state: :upgraded} = conn, payload) do
     # `upgrade/3` is refused by the adapter, so this is a Plug that set
     # the state by hand: nothing was sent.
     reply_status(payload, 500)
+    %{conn | status: 500, state: :sent}
   end
 
-  defp finish(%Plug.Conn{state: :unset}, payload) do
+  defp finish(%Plug.Conn{state: :unset} = conn, payload) do
     Logger.error("MuroPlug: a Plug returned without sending a response")
     reply_status(payload, 500)
+    %{conn | status: 500, state: :sent}
   end
 
   defp finish(other, payload) do
     Logger.error("MuroPlug: a Plug returned #{inspect(other)}, not a Plug.Conn")
     reply_status(payload, 500)
+    other
   end
 
   # The Plug raised, threw, or exited.
@@ -130,7 +188,7 @@ defmodule MuroPlug.H2.Worker do
 
   ## Plug.Conn
 
-  defp build_conn(payload, req, args) do
+  defp build_conn(payload, req, args, owner) do
     {host, port} = host_port(req.authority, args.sock)
     {path, query} = split_target(req.path)
 
@@ -138,7 +196,7 @@ defmodule MuroPlug.H2.Worker do
 
     {Adapter, payload}
     |> Plug.Conn.Adapter.conn(req.method, uri, args.peer.address, req.headers)
-    |> Map.put(:owner, self())
+    |> Map.put(:owner, owner)
   end
 
   # `:path` is the request target (RFC 9113 8.3.1): `*` for OPTIONS, else

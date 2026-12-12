@@ -24,7 +24,7 @@ defmodule MuroPlug.Adapter do
 
   @behaviour Plug.Conn.Adapter
 
-  alias MuroPlug.{Book, Chunked, HTTP}
+  alias MuroPlug.{Book, Chunked, HTTP, Shutdown, Telemetry}
   alias ThousandIsland.Socket
 
   defstruct [
@@ -70,8 +70,12 @@ defmodule MuroPlug.Adapter do
     bodyless = bodyless?(status)
     headers = drop(headers, ["content-length", "transfer-encoding"])
 
+    size = IO.iodata_length(body)
+
     length =
-      if bodyless, do: [], else: [{"content-length", Integer.to_string(IO.iodata_length(body))}]
+      if bodyless, do: [], else: [{"content-length", Integer.to_string(size)}]
+
+    if not (bodyless or p.head), do: Telemetry.add_resp(size)
 
     {headers, extra} = framing(out, headers)
     head = HTTP.head(version(p), status, headers, length ++ extra)
@@ -105,8 +109,12 @@ defmodule MuroPlug.Adapter do
           {:ok, nil, p}
         else
           case Socket.sendfile(p.socket, path, offset, length) do
-            {:ok, _} -> {:ok, nil, %{p | resp: {:done, out, n + length}}}
-            {:error, _} -> {:ok, nil, %{p | resp: {:failed, out}}}
+            {:ok, _} ->
+              Telemetry.add_resp(length)
+              {:ok, nil, %{p | resp: {:done, out, n + length}}}
+
+            {:error, _} ->
+              {:ok, nil, %{p | resp: {:failed, out}}}
           end
         end
 
@@ -141,8 +149,12 @@ defmodule MuroPlug.Adapter do
             else: body
 
         case Socket.send(p.socket, data) do
-          :ok -> {:ok, nil, %{p | resp: {:chunked, out, n + IO.iodata_length(data)}}}
-          {:error, reason} -> {:error, reason}
+          :ok ->
+            Telemetry.add_resp(size)
+            {:ok, nil, %{p | resp: {:chunked, out, n + IO.iodata_length(data)}}}
+
+          {:error, reason} ->
+            {:error, reason}
         end
     end
   end
@@ -238,6 +250,7 @@ defmodule MuroPlug.Adapter do
     case Socket.recv(p.socket, min(rem, step), timeout) do
       {:ok, data} ->
         k = byte_size(data)
+        Telemetry.add_req(k)
         read_cl(p, [acc | data], got + k, rem - k, len, step, timeout)
 
       {:error, reason} ->
@@ -246,8 +259,10 @@ defmodule MuroPlug.Adapter do
     end
   end
 
-  defp read_chunked(p, {:done, data, rest}, acc, _got, _len, _timeout),
-    do: {:ok, IO.iodata_to_binary([acc | data]), %{p | body: :done, leftover: rest}}
+  defp read_chunked(p, {:done, data, rest}, acc, _got, _len, _timeout) do
+    Telemetry.add_req(IO.iodata_length(data))
+    {:ok, IO.iodata_to_binary([acc | data]), %{p | body: :done, leftover: rest}}
+  end
 
   # Bad framing or a total past max on a streamed body: the handler
   # owes the book's overStatus (400 or 413) when nothing was sent.
@@ -257,8 +272,10 @@ defmodule MuroPlug.Adapter do
   end
 
   defp read_chunked(p, {:more, data, dec}, acc, got, len, timeout) do
+    n = IO.iodata_length(data)
+    Telemetry.add_req(n)
     acc = [acc | data]
-    got = got + IO.iodata_length(data)
+    got = got + n
 
     if got >= len do
       {:more, IO.iodata_to_binary(acc), %{p | body: {:chunked, dec, <<>>}}}
@@ -315,7 +332,7 @@ defmodule MuroPlug.Adapter do
   # Ask the book how to frame this response.
   defp hand(p, status, headers, pull) do
     Book.hand(p.req,
-      close: close_header?(headers) or body_open?(p),
+      close: close_header?(headers) or body_open?(p) or Shutdown.pending?(),
       bad: status >= 400 and status <= 599,
       owe: true,
       refused: false,
