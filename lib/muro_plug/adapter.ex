@@ -75,12 +75,17 @@ defmodule MuroPlug.Adapter do
     length =
       if bodyless, do: [], else: [{"content-length", Integer.to_string(size)}]
 
-    if not (bodyless or p.head), do: Telemetry.add_resp(size)
-
     {headers, extra} = framing(out, headers)
     head = HTTP.head(version(p), status, headers, length ++ extra)
     data = if bodyless or p.head, do: head, else: [head, body]
-    write(p, out, data, :done)
+    {:ok, nil, sent} = write(p, out, data, :done)
+
+    # Body octets count only after the write. A failed write, `HEAD`,
+    # and a bodyless status stay at 0.
+    if not (bodyless or p.head) and match?({:done, _, _}, sent.resp),
+      do: Telemetry.add_resp(size)
+
+    {:ok, nil, sent}
   end
 
   @impl true

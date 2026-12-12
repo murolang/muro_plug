@@ -54,12 +54,13 @@ defmodule MuroPlug.Handler do
 
   An idle keep-alive connection is blocked in the receive, so the exit
   is handled at once and the socket closes without waiting out
-  `:idle_timeout`. A request that has not entered the Plug (headers
-  still arriving, a body still arriving, or a pipelined tail) is not
-  answered and is not passed to the Plug. Its request span, if the
-  first byte was already accepted as HTTP/1, ends with `:error` set to
-  `:shutdown`. Writing a status onto a request the client is still
-  sending would desynchronize that client, so nothing is written.
+  `:idle_timeout`. A request that has not entered the Plug is not
+  answered and is not passed to the Plug. Writing a status onto a
+  request the client is still sending would desynchronize that client,
+  so nothing is written. A partial request already accepted (`req_at`
+  set: headers still arriving, or a body still arriving) ends its span
+  with `:error` set to `:shutdown`. A buffered pipelined follow-up is
+  discarded without starting a span.
 
   HTTP/2 still sends GOAWAY from `MuroPlug.H2.Session.handle_shutdown/2`.
   A WebSocket still closes with status 1001.
@@ -733,7 +734,9 @@ defmodule MuroPlug.Handler do
     next = Book.step(Book.take(out), :wrote, buf, state.cfg, n, n)
     # The response finished this request. A pipelined tail is a new one,
     # unless the server is already shutting down: then the tail is
-    # dropped and the socket closes after this response.
+    # discarded without starting a span, and the socket closes after
+    # this response. A partial request (`req_at` set) is a different
+    # case: `handle_shutdown/2` ends that span with `error: :shutdown`.
     state = %{state | cont_sent: false}
 
     cond do

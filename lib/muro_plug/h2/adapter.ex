@@ -69,7 +69,6 @@ defmodule MuroPlug.H2.Adapter do
   def send_resp(%__MODULE__{} = p, status, headers, body) do
     size = IO.iodata_length(body)
     bodyless = bodyless?(status)
-    if not (bodyless or p.head), do: Telemetry.add_resp(size)
     length = if status in 100..199 or status in [204, 304], do: [], else: [content_length(size)]
 
     case block(status, headers, length) do
@@ -240,10 +239,24 @@ defmodule MuroPlug.H2.Adapter do
     Process.put(@sent_key, true)
 
     case call(p, headers, data) do
-      :ok -> {:ok, nil, %{p | ended: ended?(headers, data)}}
-      {:error, _} -> {:ok, nil, %{p | ended: true}}
+      :ok ->
+        # After the session has written the frames. A refused block
+        # sends an empty 500 through here with no body, and a failed
+        # write does not count.
+        count_written(data)
+        {:ok, nil, %{p | ended: ended?(headers, data)}}
+
+      {:error, _} ->
+        {:ok, nil, %{p | ended: true}}
     end
   end
+
+  defp count_written({body, _end}) do
+    n = IO.iodata_length(body)
+    if n > 0, do: Telemetry.add_resp(n), else: :ok
+  end
+
+  defp count_written(_data), do: :ok
 
   defp ended?({:headers, _, true}, _data), do: true
   defp ended?(_headers, {_, true}), do: true

@@ -106,6 +106,10 @@ defmodule MuroPlug.H2.Connection do
             jobs: [],
             out: [],
             out_size: 0,
+            # `{sid, octets}` of response DATA queued in `out` and not yet
+            # handed to the session. Payload only: the 9-octet frame
+            # header is not a body byte. Cleared by `take_resp/1`.
+            resp_out: [],
             events: [],
             rsts: {0, 0}
 
@@ -152,6 +156,17 @@ defmodule MuroPlug.H2.Connection do
   @doc "The frames queued so far, as iodata, and the connection with an empty queue."
   @spec take_out(t()) :: {iodata(), t()}
   def take_out(%__MODULE__{out: out} = c), do: {:lists.reverse(out), %{c | out: [], out_size: 0}}
+
+  @doc """
+  Response DATA payload octets queued since the last take, oldest first.
+
+  One `{stream_id, octets}` per DATA frame that was placed in the queue
+  `take_out/1` returns. The session counts these only after that write
+  succeeds. An empty DATA frame (end of stream, no payload) is omitted.
+  """
+  @spec take_resp(t()) :: {[{pos_integer(), non_neg_integer()}], t()}
+  def take_resp(%__MODULE__{resp_out: resp} = c),
+    do: {:lists.reverse(resp), %{c | resp_out: []}}
 
   @doc "The events so far, oldest first."
   @spec take_events(t()) :: {list(), t()}
@@ -1088,13 +1103,12 @@ defmodule MuroPlug.H2.Connection do
           with 0 <- Sem.acctClass(a),
                {:ok, st} <- send_event(s, ev) do
             flags = if last and es, do: Frame.flagEndStream(), else: 0
+            payload = binary_part(data, off, n)
 
             c =
-              push(
-                %{c | send_conn: signed(Sem.acctConn(a))},
-                frame(@data, flags, sid, binary_part(data, off, n)),
-                9 + n
-              )
+              %{c | send_conn: signed(Sem.acctConn(a))}
+              |> push(frame(@data, flags, sid, payload), 9 + n)
+              |> note_resp_out(sid, n)
 
             s = %{s | send_win: signed(Sem.acctStream(a)), st: st}
 
@@ -1115,6 +1129,10 @@ defmodule MuroPlug.H2.Connection do
   end
 
   defp drop_job(c, sid), do: %{c | jobs: List.delete(c.jobs, sid)}
+
+  # A zero-length DATA frame ends the stream and carries no body octets.
+  defp note_resp_out(c, _sid, 0), do: c
+  defp note_resp_out(c, sid, n), do: %{c | resp_out: [{sid, n} | c.resp_out]}
 
   defp fail_job(c, %Strm{job: nil}, _result), do: c
 

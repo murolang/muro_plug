@@ -139,6 +139,31 @@ defmodule MuroPlug.TelemetryTest do
       end
     end
 
+    # Headers and a chunk, then a raise. The response has started, so
+    # the stream is reset; the span must still be `:exception`.
+    defp route(%{request_path: "/chunk_raise"} = conn, _opts) do
+      conn = send_chunked(conn, 200)
+      {:ok, conn} = chunk(conn, "hi")
+      _ = conn
+      raise "after chunk"
+    end
+
+    # A prefix of the body, then wait. The caller kills or closes the
+    # stream and the span must report those written octets.
+    defp route(%{request_path: "/drip"} = conn, opts) do
+      conn = send_chunked(conn, 200)
+      {:ok, conn} = chunk(conn, "partial")
+      send(opts[:test], {:drip, self()})
+
+      receive do
+        :go ->
+          {:ok, conn} = chunk(conn, "done")
+          conn
+      after
+        2_000 -> conn
+      end
+    end
+
     defp route(conn, _opts), do: send_resp(conn, 200, "ok")
   end
 
@@ -496,6 +521,50 @@ defmodule MuroPlug.TelemetryTest do
       assert stop.http_version == :"HTTP/2"
       assert stop.error == :closed
       quiet(plug_filter(H2App))
+    end
+
+    test "a Plug that raises after headers and a chunk ends with :exception" do
+      port = serve(H2App)
+      filter = plug_filter(H2App)
+      c = MintClient.connect(port)
+      {_c, _ref} = MintClient.request(c, "GET", "/chunk_raise", [], nil)
+
+      assert [
+               {[:muro_plug, :request, :start], _start_meas, start_meta},
+               {[:muro_plug, :request, :exception], _meas, meta}
+             ] = await_events(filter, 2)
+
+      assert meta.kind == :error
+      assert %RuntimeError{message: "after chunk"} = meta.exception
+      assert meta.telemetry_span_context == start_meta.telemetry_span_context
+      assert meta.http_version == :"HTTP/2"
+      quiet(filter)
+    end
+
+    test "a stream closed after a partial body reports the bytes written" do
+      port = serve({H2App, test: self()})
+      filter = plug_filter(H2App)
+      written = byte_size("partial")
+
+      # The worker is killed while the span is still open: `exit_ending`.
+      c = MintClient.connect(port)
+      {_c, _ref} = MintClient.request(c, "GET", "/drip", [], nil)
+      assert_receive {:drip, worker}, 2_000
+      Process.exit(worker, {:shutdown, :closed})
+      %{stop: killed, stop_meas: killed_meas} = pair!(await_events(filter, 2))
+      assert killed.error == :closed
+      assert killed_meas.resp_body_bytes == written
+
+      # The connection drops with the stream still open: `close_open_spans`.
+      c = MintClient.connect(port)
+      {c, _ref} = MintClient.request(c, "GET", "/drip", [], nil)
+      assert_receive {:drip, _worker}, 2_000
+      MintClient.close(c)
+      %{stop: closed, stop_meas: closed_meas} = pair!(await_events(filter, 2))
+      assert closed.http_version == :"HTTP/2"
+      assert closed.error == :closed
+      assert closed_meas.resp_body_bytes == written
+      quiet(filter)
     end
   end
 

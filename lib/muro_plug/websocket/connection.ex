@@ -607,41 +607,38 @@ defmodule MuroPlug.WebSocket.Connection do
     end
   end
 
-  # Send any last frames and the close, run terminate/2, then wait for
-  # the client's close so the close frame is not lost to a reset.
-  # Compress first (while the :zlib streams are still open), then close
-  # them in terminate/2.
+  # Encode while the :zlib streams are still open, write the close,
+  # then `terminate/2` (which emits `:stop` and runs
+  # `WebSock.terminate/2`). The close payload counts only after that
+  # write succeeds. A failed write on a clean stop becomes the span's
+  # `:error`; an error stop keeps the reason the callback is given.
   defp stop(reason, detail, msgs, socket, conn) do
     close_reason = if reason == :normal, do: :normal, else: {:error, reason}
 
     case encode_all(msgs, conn) do
       {:ok, data, conn} ->
-        conn = tally_close(conn, detail)
-        conn = terminate(conn, close_reason)
-
-        case Socket.send(socket, [data, close_frame(detail)]) do
-          :ok ->
-            Process.send_after(self(), @close_timer, conn.close_timeout)
-            {:linger, %{conn | phase: :closing}}
-
-          {:error, _} ->
-            {:close, %{conn | phase: :closed}}
-        end
+        finish_stop(socket, conn, [data, close_frame(detail)], detail, close_reason)
 
       {:error, _reason, conn} ->
-        conn = tally_close(conn, detail)
-        conn = terminate(conn, close_reason)
-
-        case Socket.send(socket, close_frame(detail)) do
-          :ok ->
-            Process.send_after(self(), @close_timer, conn.close_timeout)
-            {:linger, %{conn | phase: :closing}}
-
-          {:error, _} ->
-            {:close, %{conn | phase: :closed}}
-        end
+        finish_stop(socket, conn, close_frame(detail), detail, close_reason)
     end
   end
+
+  defp finish_stop(socket, conn, data, detail, close_reason) do
+    case Socket.send(socket, data) do
+      :ok ->
+        conn = conn |> tally_close(detail) |> terminate(close_reason)
+        Process.send_after(self(), @close_timer, conn.close_timeout)
+        {:linger, %{conn | phase: :closing}}
+
+      {:error, write_reason} ->
+        conn = terminate(%{conn | phase: :closed}, stop_reason(close_reason, write_reason))
+        {:close, conn}
+    end
+  end
+
+  defp stop_reason(:normal, write_reason), do: {:error, write_reason}
+  defp stop_reason({:error, _} = error, _write_reason), do: error
 
   defp code_for(:normal), do: 1000
   defp code_for(:shutdown), do: 1000
@@ -725,8 +722,10 @@ defmodule MuroPlug.WebSocket.Connection do
   # The close payload is the status code (2 octets) plus the reason,
   # not the frame header. `:empty` is a close with no code.
   defp send_close(socket, conn, spec) do
-    _ = Socket.send(socket, close_frame(spec))
-    tally_close(conn, spec)
+    case Socket.send(socket, close_frame(spec)) do
+      :ok -> tally_close(conn, spec)
+      {:error, _} -> conn
+    end
   end
 
   defp tally_close(conn, :empty), do: tally(conn, :send, :close, <<>>)

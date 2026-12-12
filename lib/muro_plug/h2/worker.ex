@@ -48,12 +48,17 @@ defmodule MuroPlug.H2.Worker do
 
         {:raised, kind, reason, stack} ->
           {kind, reason, stack} = unwrap(kind, reason, stack)
-          failed(payload(conn), kind, reason, stack)
 
+          # Report before `failed/4`. A response that has already started
+          # resets the stream, and the session then exits this process.
+          # The exception has to be in the session's mailbox first, or
+          # that exit ends the span as `:stop` with `error: :closed`.
           send(
             session,
             {:muro_h2, :span_exception, self(), kind, reason, stack, %{conn: conn}}
           )
+
+          failed(payload(conn), kind, reason, stack)
       end
     catch
       kind, reason ->

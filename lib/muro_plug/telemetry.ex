@@ -22,11 +22,21 @@ defmodule MuroPlug.Telemetry do
 
     Measurements:
 
-    * `:monotonic_time` - `System.monotonic_time/0` when the request's
-      first byte was received. For a request that is already complete
-      when the span opens (a protocol rejection, a timeout, a shutdown
-      of a partial request), this is that earlier time, and the event
-      itself is emitted when the request ends.
+    * `:monotonic_time` - `System.monotonic_time/0` at the start of the
+      span, which is not the same instant on HTTP/1 and HTTP/2.
+
+      On HTTP/1.0 and HTTP/1.1 it is when the request's first byte was
+      accepted. The `:start` event is emitted when the request is
+      runnable (the Plug is entered) or, when the request ends without
+      the Plug (a protocol rejection, a timeout, or a shutdown of a
+      partial request whose `req_at` is set), at that ending. The
+      measurement is still that earlier first-byte time.
+
+      On HTTP/2 it is when the span opens: the request's HEADERS block
+      is complete and the stream's Plug is about to run, or the
+      connection rejects the request itself (for example `CONNECT`).
+      It is not backdated to an earlier frame or to the connection's
+      first byte.
 
     Metadata:
 
@@ -71,13 +81,21 @@ defmodule MuroPlug.Telemetry do
       abandoned because the server is shutting down, `:unsent` when the
       Plug returned without a response (the connection then writes
       500), `:closed` when an HTTP/2 worker is killed because the
-      connection or stream ended
+      connection or stream ended.
+
+      `MuroPlug.WebSocket.UpgradeError` and
+      `WebSockAdapter.UpgradeError` end this span with `:stop` and
+      `error: {:protocol, status}` (`400`, or `426` when the version
+      is not 13). They are not `:exception`: the handshake was refused
+      before a WebSocket span exists.
 
   * `[:muro_plug, :request, :exception]`
 
     The Plug (or the HTTP/2 worker running it) raised, threw, or exited.
     The connection still writes its error response where it can. There
-    is no `:stop` for this span.
+    is no `:stop` for this span. `MuroPlug.WebSocket.UpgradeError` and
+    `WebSockAdapter.UpgradeError` do not take this path; they end the
+    request span with `:stop` and `error: {:protocol, status}`.
 
     Measurements: `:monotonic_time`, `:duration`.
 

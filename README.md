@@ -209,9 +209,15 @@ no user code. A span that emitted `:start` ends with exactly one of
 `:stop` or `:exception`.
 
 `[:muro_plug, :request, *]` is one HTTP/1.0, HTTP/1.1, or HTTP/2
-request. `:start` measurements: `:monotonic_time` (native time when
-the request's first byte was received; the event itself is emitted
-when the request is runnable, or when it fails). `:start` metadata:
+request. `:start` measurements: `:monotonic_time` (native time). On
+HTTP/1 this is when the request's first byte was accepted; the event
+itself is emitted when the request is runnable, or when it ends
+without the Plug (a rejection, a timeout, or a shutdown of a partial
+request), and the measurement stays that earlier time. On HTTP/2 it
+is when the span opens: the HEADERS block is complete and the Plug is
+about to run, or the connection rejects the request itself (for
+example `CONNECT`). It is not backdated to an earlier frame.
+`:start` metadata:
 `:telemetry_span_context`, `:connection_telemetry_span_context` (the
 Thousand Island connection span, when the socket has one), `:conn`
 (absent when the request was rejected before a conn could be built),
@@ -234,7 +240,10 @@ disconnect, a failed write, or an HTTP/2 worker killed because the
 stream or connection ended, `:timeout` for a read timeout, `:shutdown`
 for a request abandoned because the server is shutting down, and
 `:unsent` when the Plug returned without a response (the connection
-then writes 500).
+then writes 500). `MuroPlug.WebSocket.UpgradeError` and
+`WebSockAdapter.UpgradeError` end the request span with `:stop` and
+`error: {:protocol, status}` (`400`, or `426` for a version other
+than 13), not with `:exception`.
 
 `:exception` measurements are `:monotonic_time` and `:duration`.
 Metadata adds `:kind` (`:error`, `:exit`, or `:throw`), `:exception`,
@@ -289,15 +298,17 @@ What this implementation guarantees, while the process is still alive:
 * After that response the connection does not start another request.
   A keep-alive request and a pipelined request already in the buffer
   are both left unserved, including one whose bytes are complete.
+  That buffered pipelined follow-up is discarded without starting a
+  span.
 * An idle keep-alive connection is blocked in the socket receive, so
   the exit is handled at once and the socket closes without waiting
   out `:idle_timeout`.
 * A request that has not entered the Plug is not answered and nothing
-  is written for it. That covers headers still arriving, a body still
-  arriving, and the pipelined tail above. Writing a status onto a
-  request the client is still sending would desynchronize that client.
-  If the first byte was already accepted as HTTP/1, the request span
-  ends with `:error` set to `:shutdown`.
+  is written for it. Writing a status onto a request the client is
+  still sending would desynchronize that client. A partial request
+  already accepted (`req_at` set: headers still arriving, or a body
+  still arriving) ends its span with `:error` set to `:shutdown`.
+  A buffered pipelined follow-up is discarded without starting a span.
 
 HTTP/2 is unchanged: `MuroPlug.H2.Session.handle_shutdown/2` writes
 GOAWAY and the socket then closes, and a stream still running ends
