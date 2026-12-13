@@ -22,6 +22,12 @@ defmodule MuroPlug do
   multiplexed; a request body is read as DATA arrives, and a response
   waits for the peer's flow-control windows.
 
+  `MuroPlug.Telemetry` emits a span for each HTTP request and each
+  upgraded WebSocket. On server shutdown an HTTP/1.1 connection
+  finishes a request already inside the Plug and does not start
+  another; the README states what that path guarantees. HTTP/2 still
+  sends GOAWAY, and a WebSocket still closes with 1001.
+
   ## Usage
 
       children = [

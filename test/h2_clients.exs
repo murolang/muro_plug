@@ -345,23 +345,33 @@ defmodule MuroPlug.MintClient do
     end
   end
 
-  # Process one message from the socket.
+  # Process one socket message. Anything else stays in the mailbox:
+  # a catch-all receive would drop telemetry and other test messages
+  # that arrive while the response is still in flight.
   def pump(c, timeout) do
     receive do
-      msg ->
-        case Mint.HTTP.stream(c.conn, msg) do
-          {:ok, conn, responses} ->
-            {:ok, Enum.reduce(responses, %{c | conn: conn}, &add/2)}
-
-          {:error, conn, error, responses} ->
-            c = Enum.reduce(responses, %{c | conn: conn}, &add/2)
-            {:ok, %{c | resp: Map.new(c.resp, fn {r, v} -> {r, %{v | error: error}} end)}}
-
-          :unknown ->
-            pump(c, timeout)
-        end
+      {:tcp, _, _} = msg -> stream_msg(c, msg, timeout)
+      {:tcp_closed, _} = msg -> stream_msg(c, msg, timeout)
+      {:tcp_error, _, _} = msg -> stream_msg(c, msg, timeout)
+      {:ssl, _, _} = msg -> stream_msg(c, msg, timeout)
+      {:ssl_closed, _} = msg -> stream_msg(c, msg, timeout)
+      {:ssl_error, _, _} = msg -> stream_msg(c, msg, timeout)
     after
       timeout -> :timeout
+    end
+  end
+
+  defp stream_msg(c, msg, timeout) do
+    case Mint.HTTP.stream(c.conn, msg) do
+      {:ok, conn, responses} ->
+        {:ok, Enum.reduce(responses, %{c | conn: conn}, &add/2)}
+
+      {:error, conn, error, responses} ->
+        c = Enum.reduce(responses, %{c | conn: conn}, &add/2)
+        {:ok, %{c | resp: Map.new(c.resp, fn {r, v} -> {r, %{v | error: error}} end)}}
+
+      :unknown ->
+        pump(c, timeout)
     end
   end
 
