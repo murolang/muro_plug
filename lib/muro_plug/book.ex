@@ -124,15 +124,19 @@ defmodule MuroPlug.Book do
           target: binary(),
           path: binary(),
           query: binary(),
-          version: binary()
+          version: binary(),
+          abs_host: binary() | nil
         }
   def views(buf) when is_binary(buf) do
+    raw = Step.rawTarget(buf)
+
     %{
       method: Step.methodView(buf),
       target: Step.targetView(buf),
       path: Step.pathView(buf),
       query: Step.queryView(buf),
-      version: Step.versionView(buf)
+      version: Step.versionView(buf),
+      abs_host: if(Step.absGood(raw), do: Step.absAuth(raw))
     }
   end
 

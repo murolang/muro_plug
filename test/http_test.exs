@@ -466,9 +466,80 @@ defmodule MuroPlug.HTTPTest do
              ~r/^127\.0\.0\.1 HTTP\/1\.0 127\.0\.0\.1:\d+$/
   end
 
+  defmodule InspectConn do
+    import Plug.Conn
+
+    def init(opts), do: opts
+
+    def call(conn, _opts) do
+      info =
+        Enum.join(
+          [
+            conn.method,
+            conn.request_path,
+            conn.query_string,
+            conn.host,
+            Integer.to_string(conn.port),
+            Enum.join(get_req_header(conn, "host"), ",")
+          ],
+          "|"
+        )
+
+      send_resp(conn, 200, info)
+    end
+  end
+
   test "absolute-form targets", %{port: port} do
     assert request(port, "GET http://h/abs/path?q=1 HTTP/1.1\r\nHost: h\r\n\r\n").body ==
              "GET /abs/path"
+
+    p = serve(InspectConn)
+
+    # Effective host comes from the URI authority (RFC 9112 3.2.2),
+    # overriding the received Host header, and path/query come from the URI.
+    r = request(p, "GET http://example.com:8080/abs/path?a=1&b=2 HTTP/1.1\r\nHost: other\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/abs/path|a=1&b=2|example.com|8080|example.com:8080"}
+
+    # https:// and uppercase schemes work, and empty path becomes "/".
+    r = request(p, "GET HTTPS://secure.example/ HTTP/1.1\r\nHost: ignored\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/||secure.example|#{p}|secure.example"}
+
+    r = request(p, "GET http://example.com HTTP/1.1\r\nHost:\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/||example.com|#{p}|example.com"}
+
+    # Empty path with a query still reaches Plug with path "/" and the query.
+    r = request(p, "GET http://example.com?k=v HTTP/1.1\r\nHost: ignored\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/|k=v|example.com|#{p}|example.com"}
+
+    # Empty port is stripped from the authority; IPv6 literals keep brackets.
+    r = request(p, "GET http://example.com:/a HTTP/1.1\r\nHost: ignored\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/a||example.com|#{p}|example.com"}
+
+    r = request(p, "GET http://[::1]:9090/v6?x=1 HTTP/1.1\r\nHost: ignored\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/v6|x=1|[::1]|9090|[::1]:9090"}
+
+    r = request(p, "GET http://[::1]:/v6 HTTP/1.1\r\nHost: ignored\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/v6||[::1]|#{p}|[::1]"}
+
+    # HTTP/1.0 with no Host header still gets the URI authority as conn.host/port.
+    r = request(p, "GET http://ten.example:81/p?q=1 HTTP/1.0\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/p|q=1|ten.example|81|"}
+
+    r = request(p, "GET https://ten.example/p HTTP/1.0\r\nHost: other\r\n\r\n")
+    assert {r.status, r.body} == {200, "GET|/p||ten.example|#{p}|ten.example"}
+
+    # Malformed absolute-form targets are 400.
+    for bad <- [
+          "GET http://user@example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+          "GET http:///a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+          "GET http://example.com:65536/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+          "GET http://example.com/a#frag HTTP/1.1\r\nHost: example.com\r\n\r\n",
+          "GET http:foo HTTP/1.1\r\nHost: example.com\r\n\r\n",
+          "CONNECT http://example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+          "GET http://example.com/a HTTP/1.1\r\nHost: bad host\r\n\r\n"
+        ] do
+      assert_bad(p, bad)
+    end
   end
 
   test "idle connections close after idle_timeout" do
