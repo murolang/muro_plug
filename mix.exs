@@ -68,14 +68,13 @@ defmodule MuroPlug.MixProject do
         "GitHub" => "https://github.com/murolang/muro_plug",
         "muro-http" => "https://github.com/murolang/muro-http"
       },
-      files:
-        ~w(lib priv/muro mix.exs muro.exs README.md CHANGELOG.md BENCH.md LICENSE .formatter.exs)
+      files: ~w(lib mix.exs muro.exs README.md CHANGELOG.md BENCH.md LICENSE .formatter.exs)
     ]
   end
 end
 
 # OTP inlines a local call only when the module asks for it with
-# `@compile`. muro 0.27.8 already writes `@compile {:inline, ...}`
+# `@compile`. muro 0.28.7 already writes `@compile {:inline, ...}`
 # for the book's helpers and `muro_u64/1`. It does not write a
 # module-wide `:inline`, nor `inline_size`, `inline_effort`, or
 # `inline_unroll`. Without those, helpers can still miss inlining
@@ -126,7 +125,10 @@ defmodule Mix.Tasks.Compile.MuroInline do
     {MuroPlug.Step, "lib/muro_plug/step.ex", [{:inline, @step_inline} | @h2_inline]},
     {MuroPlug.H2.Frame, "lib/muro_plug/h2/frame.ex", @h2_inline},
     {MuroPlug.H2.Hpack, "lib/muro_plug/h2/hpack.ex", @h2_inline},
-    {MuroPlug.H2.Sem, "lib/muro_plug/h2/sem.ex", @h2_inline}
+    {MuroPlug.H2.Sem, "lib/muro_plug/h2/sem.ex", @h2_inline},
+    {MuroPlug.Ws.Frame, "lib/muro_plug/ws/frame.ex", @h2_inline},
+    {MuroPlug.Ws.Upgrade, "lib/muro_plug/ws/upgrade.ex", @h2_inline},
+    {MuroPlug.Ws.Utf8, "lib/muro_plug/ws/utf8.ex", @h2_inline}
   ]
 
   @impl true
