@@ -38,7 +38,10 @@ defmodule MuroPlug.MixProject do
 
   defp deps do
     [
-      {:muro, "~> 0.27.8"},
+      {:muro, "~> 0.28.7"},
+      # Temporary until muro_http 0.3.5 is on Hex, then {:muro_http, "~> 0.3.5", runtime: false}.
+      {:muro_http,
+       git: "https://github.com/murolang/muro-http.git", branch: "muro-028", runtime: false},
       {:thousand_island, "~> 1.0"},
       {:plug, "~> 1.16"},
       {:telemetry, "~> 1.0"},
