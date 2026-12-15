@@ -9,13 +9,15 @@ protocol facts of a connection. Any Plug, or a
 
 ## Status
 
-Version 0.2.4: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
+Version 0.3.0: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
 on by default (ALPN `"h2"` over TLS and h2c with prior knowledge over TCP,
 next to HTTP/1.1 on the same port), and WebSockets (RFC 6455, through
 `WebSock`) over HTTP/1.1: `ws://` and `wss://`, including Phoenix channels
 and LiveView sockets, with optional RFC 7692 `permessage-deflate`. The
-HTTP/2 server passes h2spec 2.6.0, default and `--strict`, over TLS and
-h2c (see [h2spec](#h2spec)). See [HTTP/2](#http2) and the CHANGELOG.
+protocol decisions for HTTP/1.1, HTTP/2, and WebSockets come from the
+checked books in the `muro_http` dependency. The HTTP/2 server passes
+h2spec 2.6.0, default and `--strict`, over TLS and h2c (see
+[h2spec](#h2spec)). See [HTTP/2](#http2) and the CHANGELOG.
 
 ## Usage
 
@@ -24,7 +26,7 @@ Add the [Hex](https://hex.pm/packages/muro_plug) dependency:
 ```elixir
 def deps do
   [
-    {:muro_plug, "~> 0.2.4"}
+    {:muro_plug, "~> 0.3.0"}
   ]
 end
 ```
@@ -127,16 +129,16 @@ end
 `muro_plug` depends on `websock` only; `websock_adapter` (a Phoenix
 dependency already) is what applications call.
 
-* The request head is parsed and validated by the book like any other
-  request. `MuroPlug.Adapter.upgrade/3` then checks the RFC 6455
-  opening handshake: `GET`, HTTP/1.1, a Host, an `Upgrade` header with
-  the `websocket` token and a `Connection` header with `upgrade`
-  (case-insensitive, in a list or across lines), `Sec-WebSocket-Version:
-  13`, and one `Sec-WebSocket-Key` that is base64 of 16 octets. A
-  failing request raises `MuroPlug.WebSocket.UpgradeError` and gets
-  `400`, or `426` with `sec-websocket-version: 13` for another version
-  (`WebSockAdapter`'s own early check answers `400`, and Phoenix
-  renders its own `400`).
+* The request head is parsed and validated by the HTTP/1.1 book like
+  any other request. `MuroPlug.Adapter.upgrade/3` then checks the
+  RFC 6455 opening handshake via `MuroPlug.Ws.Upgrade` (`ws/upgrade.muro`):
+  `GET`, HTTP/1.1, a Host, an `Upgrade` header with the `websocket` token
+  and a `Connection` header with `upgrade` (case-insensitive, in a list
+  or across lines), `Sec-WebSocket-Version: 13`, and one
+  `Sec-WebSocket-Key` that is base64 of 16 octets. A failing request
+  raises `MuroPlug.WebSocket.UpgradeError` and gets `400`, or `426` with
+  `sec-websocket-version: 13` for another version (`WebSockAdapter`'s own
+  early check answers `400`, and Phoenix renders its own `400`).
 * When the Plug returns, `MuroPlug.Handler` writes `101 Switching
   Protocols` with `Sec-WebSocket-Accept` and the response headers the
   Plug set (`set-cookie`, `sec-websocket-protocol`, ...; never a second
@@ -333,22 +335,32 @@ MuroPlug.Handler: read more │ owe 400/413/414/417/431/501 and close
                               ▼ wrote fact
         book closes, idles, or classifies the pipelined tail
 
-upgrade_adapter(:websocket) ──▶ Adapter.upgrade/3 checks the handshake
+upgrade_adapter(:websocket) ──▶ MuroPlug.Ws.Upgrade (ws/upgrade.muro)
                               │ Plug returns
                               ▼
         101 Switching Protocols ──▶ MuroPlug.WebSocket.Connection
-        (frames + WebSock callbacks on the same ThousandIsland.Socket)
+        (MuroPlug.Ws.Frame + MuroPlug.Ws.Utf8 + WebSock callbacks)
 ```
 
-* `priv/muro/http/step.muro`, `request.muro`, and `limits.muro` are
-  byte-identical copies of muro-http
-  [`6727eec`](https://github.com/murolang/muro-http/commit/6727eec).
-  The HTTP/2 books under `priv/muro/http2/` are the same bytes as that
-  commit. A finished header block is 400 when a field name is not a
+* The protocol books come from the `muro_http` compile-time dependency
+  (`priv/muro/{http,http2,ws}` in `muro_http`; `muro_plug` does not
+  vendor copies in its own `priv/`). `muro.exs` resolves the
+  `muro_http` path from Mix relative to the project root, so custom
+  `:deps_path` setups still work and generated headers always record
+  relative paths.
+  For HTTP/1.1 (`http/step.muro`, `request.muro`, `limits.muro`):
+  a finished header block is 400 when a field name is not a
   non-empty tchar token, when a value contains NUL or another CTL
   besides HTAB, when a value has a bare CR, or when the request target
   contains NUL. While the header end is unknown the book parks a scan
   cursor and the next chunk continues from there.
+  HTTP/1.0 and HTTP/1.1 accept `http://` and `https://` absolute-form
+  request-targets (RFC 9112 3.2.2): `pathView` and `queryView` expose
+  the URI's path and query (an empty path becomes `/`), and the URI
+  authority (`absAuth`) is the effective host for `conn.host`,
+  `conn.port`, and any `Host` field in `conn.req_headers` (an empty
+  port is stripped; userinfo, empty authority, port above 65535,
+  fragments, and `CONNECT` with an absolute-form target are 400).
   muro-http #63 closes the step when a `100 Continue` write fails
   after the peer has already closed (book phase 8). A failed write
   while the connection is still the read (phase 6) still parks the
@@ -366,15 +378,14 @@ upgrade_adapter(:websocket) ──▶ Adapter.upgrade/3 checks the handshake
   501 when every byte is tchar, and 400 otherwise. 431 is the status
   when the request line fit and the header block ran past the limit.
   muro-http #84 puts `headerLimit` and `bodyLimit` in `limits.muro`,
-  both 16384. The step folds those constants in. A host that wants one
-  other pair replaces that file and re-emits. The `:header_limit`
+  both 16384. The step folds those constants in. The `:header_limit`
   option can only lower the header block limit (`1..16_384`), because
   the emitted step folds the 16384 constant in; a header block past
-  16384 needs that book change and a re-emit. A `:body_limit` other
+  16384 needs a book change and a re-emit. A `:body_limit` other
   than 16384, and a lower `:header_limit`, are applied by the host
   around the emitted step.
-  Hex muro `0.27.8` is locked (`{:muro, "~> 0.27.8"}` in `mix.exs`,
-  `muro: "0.27.8"` in `muro.exs`, and `mix.lock` names that release).
+  Hex muro `0.28.7` is locked (`{:muro, "~> 0.28.7"}` in `mix.exs`,
+  `muro: "0.28.7"` in `muro.exs`, and `mix.lock` names that release).
   That compiler drops in-range U64 masks, lifts byte folds to private
   functions, writes `@compile {:inline, ...}` on the helpers, emits
   the header scans as `:binary.match` and a class scan as one search,
@@ -382,20 +393,22 @@ upgrade_adapter(:websocket) ──▶ Adapter.upgrade/3 checks the handshake
   inlined helpers that scan the first 16 octets by pattern matching
   and slice with `binary_part/3`. It does not write a module-wide
   `:inline`, `inline_size`, `inline_effort`, or `inline_unroll`.
-  `Mix.Tasks.Compile.MuroInline` adds those after `mix muro.gen`, and
-  the emitted sources stay the bytes the generator writes.
+  `Mix.Tasks.Compile.MuroInline` adds those after `mix muro.gen` for
+  every emitted book module (`MuroPlug.Step`, `MuroPlug.H2.*`, and
+  `MuroPlug.Ws.*`), and the emitted sources stay the bytes the
+  generator writes.
 * `lib/muro_plug/step.ex` (`MuroPlug.Step`) is generated by
   `mix muro.gen` from `muro.exs`. Do not edit it. `mix muro.gen --check`
-  compares it with the book.
+  compares every generated file with its book in `muro_http`.
 * `test/step_book_test.exs` is generated from the same book
   (`kind: :exunit`): the book's closed equations run against the
   emitted `MuroPlug.Step`.
 * `MuroPlug.Book` names the fields of the book's `Out` and feeds it
   facts. `MuroPlug.Handler` does what the `Out` says. Request views
-  (`methodView`, `targetView`, `pathView`, `queryView`, `versionView`),
-  the header-block end, Content-Length, chunked framing, request ends,
-  keep-alive, pipelining, `100 Continue`, and every protocol status are
-  the book's.
+  (`methodView`, `targetView`, `pathView`, `queryView`, `versionView`,
+  `absGood`/`absAuth`), the header-block end, Content-Length, chunked
+  framing, request ends, keep-alive, pipelining, `100 Continue`, and
+  every protocol status are the book's.
 * The host still owns: splitting the validated header block into
   Plug's `req_headers` (checked equal to the book's `headerName` /
   `headerValue` in `test/headers_test.exs`), decoding chunk data (the
@@ -403,10 +416,20 @@ upgrade_adapter(:websocket) ──▶ Adapter.upgrade/3 checks the handshake
   Content-Length past the buffered body limit, 16384 by default, or a
   chunk tail past that limit) from the socket, and rendering status
   lines and headers.
-* WebSocket framing after a `101` (`MuroPlug.WebSocket`,
-  MuroPlug.WebSocket.Frame, MuroPlug.WebSocket.Connection) is host
-  code; muro-http has no WebSocket book yet. The book still decides the
-  HTTP/1.1 upgrade request itself.
+* WebSocket protocol decisions come from `muro_http`'s `ws/upgrade.muro`
+  (`MuroPlug.Ws.Upgrade`), `ws/frame.muro` (`MuroPlug.Ws.Frame`), and
+  `ws/utf8.muro` (`MuroPlug.Ws.Utf8`), each with its generated
+  `test/ws_*_book_test.exs`. `MuroPlug.WebSocket`,
+  `MuroPlug.WebSocket.Frame`, and `MuroPlug.WebSocket.Connection` call
+  those generated modules for the opening handshake check, frame header
+  parsing and validation, fragmentation state, close payload validation,
+  and strict RFC 3629 streaming UTF-8 (skipping ASCII runs from
+  `:uAccept` via `:binary.match` on the strength of `ascii-keeps-accept`
+  in `ws/utf8.muro`). Host code retains socket I/O, buffering, payload
+  unmasking (`:crypto.exor`), outgoing server frame length encoding,
+  `Sec-WebSocket-Accept` SHA-1/base64, RFC 7692 `permessage-deflate`
+  (`MuroPlug.WebSocket.PerMessageDeflate` + RSV1 passthrough on
+  compressed data start frames), and IANA close codes `1012..1014`.
 
 ## HTTP/2
 
@@ -459,23 +482,22 @@ Differences from HTTP/1.1 that follow from the protocol:
   on a stream (RFC 8441 is not served) and server push is not offered.
   Browsers open WebSockets over HTTP/1.1.
 
-The protocol decisions are the books'. `priv/muro/http2/h2.muro` (frames,
-the connection preface, the stream state table, SETTINGS rules),
-`hpack.muro` (RFC 7541 integers, strings, Huffman, the static table, the
-dynamic table's accounting) and `h2sem.muro` (flow-control windows, field
-and block validation, `content-length` against DATA) are pinned copies of
-muro-http
-[`1b62a3e`](https://github.com/murolang/muro-http/commit/1b62a3e),
-emitted by `mix muro.gen` into `MuroPlug.H2.Frame`, `MuroPlug.H2.Hpack`
-and `MuroPlug.H2.Sem`, each with its generated `test/h2_*_book_test.exs`.
-MuroPlug.H2.Connection is a value (bytes in, bytes and events out) that
-applies those transitions; it keeps only what the books leave to a host
-(buffers, the stream table, the dynamic table's strings, the frame
-queue), after muro-http's `c/host_h2.c`. MuroPlug.H2.Session runs a
-connection in the Thousand Island handler process, MuroPlug.H2.Worker
-and `MuroPlug.H2.Adapter` run a stream's Plug. A peer that sends too many
-RST_STREAMs (rapid reset, CVE-2023-44487) is sent GOAWAY
-`ENHANCE_YOUR_CALM`.
+The protocol decisions are the books'. `http2/h2.muro` (frames,
+the connection preface and `clearOpen`, the stream state table,
+SETTINGS rules), `http2/hpack.muro` (RFC 7541 integers, strings,
+Huffman, the static table, the dynamic table's accounting), and
+`http2/h2sem.muro` (flow-control windows, field and block validation,
+`content-length` against DATA) come from the `muro_http` dependency
+and are emitted by `mix muro.gen` into `MuroPlug.H2.Frame`,
+`MuroPlug.H2.Hpack`, and `MuroPlug.H2.Sem`, each with its generated
+`test/h2_*_book_test.exs`. MuroPlug.H2.Connection is a value (bytes
+in, bytes and events out) that applies those transitions; it keeps
+only what the books leave to a host (buffers, the stream table, the
+dynamic table's strings, the frame queue), after muro-http's
+`c/host_h2.c`. MuroPlug.H2.Session runs a connection in the Thousand
+Island handler process, MuroPlug.H2.Worker and `MuroPlug.H2.Adapter`
+run a stream's Plug. A peer that sends too many RST_STREAMs (rapid
+reset, CVE-2023-44487) is sent GOAWAY `ENHANCE_YOUR_CALM`.
 
 ## h2spec
 
@@ -561,8 +583,11 @@ rejections, timeouts). `test/drain_test.exs` stops the listener while
 a request is in flight, while a keep-alive connection is idle, and
 with a pipelined follow-up.
 
-`test/websocket_test.exs` runs every WebSocket test over real TCP
-(`ws://`) and real TLS (`wss://`) sockets with a raw frame client:
+`test/ws_*_book_test.exs` run the generated equations for the three
+WebSocket books (`MuroPlug.Ws.Frame`, `MuroPlug.Ws.Upgrade`,
+`MuroPlug.Ws.Utf8`). `test/websocket_test.exs` runs every WebSocket
+test over real TCP (`ws://`) and real TLS (`wss://`) sockets with a
+raw frame client:
 the handshake and `Sec-WebSocket-Accept` (and RFC 6455's example),
 response headers on the 101, rejected upgrades (400/426), text and
 binary echo, 16- and 64-bit lengths, fragmentation with pings between
@@ -583,9 +608,9 @@ channel (join, reply, a 70 KB broadcast, heartbeat) over `ws://` and
 1.20.4, OTP 29, oha 1.17.0, governor `powersave`). The same hello-world
 Plug runs on muro_plug, Bandit, and Cowboy.
 
-The second sitting inlines the emitted word-sized predicates at compile
-time. `lib/muro_plug/step.ex` is still the `mix muro.gen` output (body
-sha256 `30fccbe9885cf662357fecda7a915474f2fd74e22eb4ef6e068fba3aba4cbc1d`).
+The second sitting inlined the emitted word-sized predicates at compile
+time; in that sitting `lib/muro_plug/step.ex` was the `mix muro.gen`
+output (body sha256 `30fccbe9885cf662357fecda7a915474f2fd74e22eb4ef6e068fba3aba4cbc1d`).
 Phoenix keep-alive GET at 64 connections, load about 5–6 in both
 sittings: muro_plug 25,144 req/s (was 19,006), Bandit 39,099 (was
 37,892), Cowboy 30,820 (was 29,043). Bandit is 1.55×. Plug mode at 64

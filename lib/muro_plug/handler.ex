@@ -26,9 +26,10 @@ defmodule MuroPlug.Handler do
   module's `handle_info/2`.
 
   HTTP/2 (MuroPlug.H2.Session) takes the connection when TLS
-  negotiated ALPN `"h2"`, or, over plain TCP, when the first bytes are
-  the HTTP/2 connection preface (h2c with prior knowledge, RFC 9113
-  3.3). The h2c upgrade of RFC 7540 3.2 is not served. Both are off
+  negotiated ALPN `"h2"`, or, over plain TCP, when `MuroPlug.H2.Frame`
+  (`checkPreface/1` and `clearOpen/4`) recognizes the HTTP/2 connection
+  preface (h2c with prior knowledge, RFC 9113 3.3) or an invalid
+  preface. The h2c upgrade of RFC 7540 3.2 is not served. Both are off
   with `http2: false`. After that point the connection never returns to
   this module's HTTP/1.1 path.
 
@@ -286,7 +287,7 @@ defmodule MuroPlug.Handler do
   ## The book's verdicts
 
   # The emitted step folds headerLimit and bodyLimit in as 16384
-  # (priv/muro/http/limits.muro). When the listener asks for those
+  # (http/limits.muro in muro_http). When the listener asks for those
   # defaults, this is the book's Out unchanged. A tighter header limit
   # closes with the book's capCode on that shorter window. A different
   # body limit moves only the buffer-or-stream threshold: the host
