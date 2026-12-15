@@ -7,9 +7,10 @@ defmodule MuroPlug.WebSocket do
 
       Plug.Conn.upgrade_adapter(conn, :websocket, {MyWebSock, state, opts})
 
-  The request head was parsed and validated by the book (step.muro) like
+  The request head was parsed and validated by the book (`step.muro`) like
   any other request. `MuroPlug.Adapter.upgrade/3` then checks the
-  RFC 6455 §4.2.1 opening handshake (`check/3` here) and keeps the
+  RFC 6455 §4.2.1 opening handshake through `MuroPlug.Ws.Upgrade`
+  (`ws/upgrade.muro`, called by `check/3` here) and keeps the
   `WebSock` spec on the payload. When the Plug returns,
   `MuroPlug.Handler` writes `101 Switching Protocols` (with the response
   headers the Plug set, such as `set-cookie` or `sec-websocket-protocol`)
@@ -70,6 +71,8 @@ defmodule MuroPlug.WebSocket do
   are ignored.
   """
 
+  alias MuroPlug.Ws.Upgrade
+
   @guid "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
   defmodule UpgradeError do
@@ -87,78 +90,78 @@ defmodule MuroPlug.WebSocket do
   def accept(key) when is_binary(key), do: Base.encode64(:crypto.hash(:sha, key <> @guid))
 
   @doc """
-  Check an RFC 6455 §4.2.1 opening handshake: `GET`, HTTP/1.1, a Host,
-  `Upgrade` with the `websocket` token and `Connection` with the
-  `upgrade` token (both case-insensitive, in any header line),
-  `Sec-WebSocket-Version: 13`, and one `Sec-WebSocket-Key` that is
-  base64 of 16 octets. Returns `{:ok, key}` or `{:error, status,
-  message, headers}`.
+  Check an RFC 6455 §4.2.1 opening handshake via `MuroPlug.Ws.Upgrade`
+  (`ws/upgrade.muro`): `GET`, HTTP/1.1, `Upgrade` with the `websocket`
+  token and `Connection` with the `upgrade` token (both case-insensitive,
+  in any header line), a non-empty `Host`, one `Sec-WebSocket-Version: 13`,
+  and one `Sec-WebSocket-Key` that is base64 of 16 octets. Returns
+  `{:ok, key}` or `{:error, status, message, headers}`.
   """
   @spec check(binary(), boolean(), [{binary(), binary()}]) ::
           {:ok, binary()} | {:error, 400 | 426, binary(), [{binary(), binary()}]}
   def check(method, http11?, headers) do
-    with :ok <- method(method),
-         :ok <- version(http11?),
-         :ok <- nonempty(headers, "host"),
-         :ok <- token(headers, "upgrade", "websocket"),
-         :ok <- token(headers, "connection", "upgrade"),
-         :ok <- ws_version(headers) do
-      key(headers)
+    version = if http11?, do: "HTTP/1.1", else: "HTTP/1.0"
+    upgrades = values(headers, "upgrade")
+    connections = values(headers, "connection")
+    hosts = values(headers, "host")
+    versions = values(headers, "sec-websocket-version")
+    keys = values(headers, "sec-websocket-key")
+
+    verdict =
+      Upgrade.upgradeCheck(
+        method,
+        version,
+        join(upgrades),
+        join(connections),
+        join_nonempty(hosts),
+        join(versions),
+        length(versions),
+        join(keys),
+        length(keys)
+      )
+
+    case verdict do
+      :upOk ->
+        {:ok, MuroPlug.HTTP.trim(hd(keys))}
+
+      fail ->
+        status = Upgrade.upgradeStatus(fail)
+        {message, extra} = failure(fail, method, upgrades, connections, versions, keys)
+        {:error, status, message, extra}
     end
   end
 
-  defp method("GET"), do: :ok
-  defp method(m), do: bad("HTTP method #{m} unsupported for a WebSocket upgrade")
+  defp failure(:upMethod, method, _upgrades, _connections, _versions, _keys),
+    do: {"HTTP method #{method} unsupported for a WebSocket upgrade", []}
 
-  defp version(true), do: :ok
-  defp version(false), do: bad("a WebSocket upgrade needs HTTP/1.1")
+  defp failure(:upVersion, _method, _upgrades, _connections, _versions, _keys),
+    do: {"a WebSocket upgrade needs HTTP/1.1", []}
 
-  defp nonempty(headers, name) do
-    if Enum.any?(values(headers, name), &(&1 != "")),
-      do: :ok,
-      else: bad("'#{name}' header is absent")
-  end
+  defp failure(:upUpgrade, _method, upgrades, _connections, _versions, _keys),
+    do: {"'upgrade' header must contain 'websocket', got #{inspect(upgrades)}", []}
 
-  defp token(headers, name, token) do
-    values = values(headers, name)
+  defp failure(:upConnection, _method, _upgrades, connections, _versions, _keys),
+    do: {"'connection' header must contain 'upgrade', got #{inspect(connections)}", []}
 
-    found =
-      Enum.any?(values, fn v ->
-        v |> :binary.split(",", [:global]) |> Enum.any?(&(lower(MuroPlug.HTTP.trim(&1)) == token))
-      end)
+  defp failure(:upHost, _method, _upgrades, _connections, _versions, _keys),
+    do: {"'host' header is absent", []}
 
-    if found,
-      do: :ok,
-      else: bad("'#{name}' header must contain '#{token}', got #{inspect(values)}")
-  end
+  defp failure(:upWsVersion, _method, _upgrades, _connections, versions, _keys),
+    do:
+      {"'sec-websocket-version' must be 13, got #{inspect(versions)}",
+       [{"sec-websocket-version", "13"}]}
 
-  defp ws_version(headers) do
-    case values(headers, "sec-websocket-version") do
-      ["13"] ->
-        :ok
-
-      other ->
-        {:error, 426, "'sec-websocket-version' must be 13, got #{inspect(other)}",
-         [{"sec-websocket-version", "13"}]}
-    end
-  end
-
-  defp key(headers) do
-    with [key] <- values(headers, "sec-websocket-key"),
-         {:ok, <<_::binary-size(16)>>} <- Base.decode64(key) do
-      {:ok, key}
+  defp failure(:upKey, _method, _upgrades, _connections, _versions, keys) do
+    if length(keys) != 1 do
+      {"'sec-websocket-key' must be one header, got #{inspect(keys)}", []}
     else
-      other when is_list(other) ->
-        bad("'sec-websocket-key' must be one header, got #{inspect(other)}")
-
-      _ ->
-        bad("'sec-websocket-key' must be base64 of 16 octets")
+      {"'sec-websocket-key' must be base64 of 16 octets", []}
     end
   end
-
-  defp bad(message), do: {:error, 400, message, []}
 
   defp values(headers, name), do: for({^name, v} <- headers, do: v)
+  defp join(list), do: Enum.join(list, ",")
+  defp join_nonempty(list), do: list |> Enum.reject(&(&1 == "")) |> join()
 
   defp lower(s), do: String.downcase(s, :ascii)
 
