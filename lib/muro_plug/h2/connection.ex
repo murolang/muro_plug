@@ -436,14 +436,9 @@ defmodule MuroPlug.H2.Connection do
         put_stream(c, %{s | worker_done: true})
 
       %Strm{} = s ->
-        c =
-          cond do
-            not s.end_sent -> stream_rst(c, s, @internal_error)
-            not s.end_recv -> stream_rst(c, s, @no_error)
-            true -> c
-          end
-
-        drive_out(c)
+        c
+        |> finish_worker_done(%{s | worker_done: true})
+        |> drive_out()
     end
   end
 
@@ -1435,19 +1430,16 @@ defmodule MuroPlug.H2.Connection do
 
             if last do
               s = %{s | job: nil, end_sent: s.end_sent or es}
-              c = c |> put_stream(s) |> drop_job(sid)
-
-              c =
-                if s.worker_done and s.end_sent and not s.end_recv and not s.rst_sent,
-                  do: stream_rst(c, s, @no_error),
-                  else: c
-
+              c = c |> put_stream(s) |> drop_job(sid) |> finish_worker_done(s)
               {reply(c, from, :ok), true}
             else
               {put_stream(c, %{s | job: %{job | off: off + n}}), true}
             end
           else
-            _ -> {fail_job(c, s, {:error, :closed}), progress}
+            _ ->
+              c = fail_job(c, s, {:error, :closed})
+              c = finish_worker_done(c, fetch(c, sid))
+              {c, progress}
           end
         end
 
@@ -1467,6 +1459,16 @@ defmodule MuroPlug.H2.Connection do
   defp fail_job(c, %Strm{job: %{from: from}, id: sid}, result) do
     c |> drop_job(sid) |> put_stream_update(sid, &%{&1 | job: nil}) |> reply(from, result)
   end
+
+  defp finish_worker_done(c, %Strm{worker_done: true, rst_sent: false} = s) do
+    cond do
+      not s.end_sent -> stream_rst(c, s, @internal_error)
+      not s.end_recv -> stream_rst(c, s, @no_error)
+      true -> c
+    end
+  end
+
+  defp finish_worker_done(c, _s), do: c
 
   ## Streams
 

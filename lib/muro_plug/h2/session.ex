@@ -588,17 +588,25 @@ defmodule MuroPlug.H2.Session do
   end
 
   defp event({:cancel, sid}, s) do
-    # A report already queued (the worker's `:span_exception` before
-    # its reset) ends the span before this exit can.
-    s = if is_map_key(s.spans, sid), do: absorb_span_for(s, sid), else: s
-
     case Map.get(s.workers, sid) do
       pid when is_pid(pid) ->
+        # A report already queued (the worker's `:span_exception` before
+        # its reset) ends the span before this exit can.
+        s = if is_map_key(s.spans, sid), do: absorb_span_for(s, sid), else: s
         Process.exit(pid, {:shutdown, :stream_reset})
         s
 
       nil ->
-        finish_span_sid(s, sid, {:stop, nil, 0, :closed})
+        case s.spans do
+          %{^sid => {_span, _req, _resp, pending, stop_report}}
+          when pending > 0 or stop_report != nil ->
+            # An async response's write and stop report are still being
+            # flushed; `deliver_replies/3` ends the span after `note_resp/2`.
+            s
+
+          _ ->
+            finish_span_sid(s, sid, {:stop, nil, 0, :closed})
+        end
     end
   end
 

@@ -1293,7 +1293,7 @@ defmodule MuroPlug.Handler do
       Step.stepFact(Step.take(out), @fact_wrote, state.buf, cfg.max_body, 1, 1, 0, 0, cfg.idle)
 
     # Fast common path: completed non-pipelined keep-alive request on an
-    # active socket with default limits — one single state update.
+    # active socket with default limits: one single state update.
     if tail == <<>> and p.leftover == <<>> and state.active and ctx.default_limits? and
          cover == 0 and want_read == 1 and phase not in [2, 5] and p.body == :done do
       {:continue,

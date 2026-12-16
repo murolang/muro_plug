@@ -11,9 +11,12 @@ defmodule MuroPlug.H2.Adapter do
     * a request body is read from `{:muro_h2_body, sid, ...}` messages,
       and each read tells the connection how many octets were consumed,
       so the peer's stream window opens as the Plug reads, not before;
-    * a response is one `:muro_h2` message per `send_*` or `chunk` call.
-      The call returns once the frames are written, which is after the
-      peer's windows let the data go. A Plug that streams a large body
+    * a response is one `:muro_h2` message per `send_*`, `chunk`, or
+      `inform` call. `send_resp/4` with a body of at most 16,384 bytes
+      returns before the session writes, while larger `send_resp/4`
+      bodies, `send_file/6`, `send_chunked/3`, `chunk/2`, and `inform/3`
+      wait until the frames are written, which is after the peer's
+      windows let the data go. A Plug that streams a large body
       therefore waits for a slow peer.
 
   A response's header block is checked with the `h2sem` book

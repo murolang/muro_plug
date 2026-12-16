@@ -296,4 +296,71 @@ defmodule MuroPlug.H2ConnectionTest do
     assert c.enc.count == 0
     assert {:ok, ^fields, _} = HPAX.decode(block, HPAX.new(0))
   end
+
+  defp queued_worker_done_stream(req_end_stream) do
+    c = Connection.new()
+    {_, c} = out(c)
+    flags = if req_end_stream, do: 5, else: 4
+
+    c =
+      Connection.input(
+        c,
+        H2Raw.preface() <>
+          H2Raw.frame(:settings, 0, 0, <<4::16, 4::32>>) <>
+          H2Raw.frame(:headers, flags, 1, request_block("/"))
+      )
+
+    {_, c} = out(c)
+    {_, c} = Connection.take_events(c)
+
+    block = Headers.encode([{":status", "200"}, {"content-length", "8"}])
+    c = Connection.respond(c, 1, {:headers, block, false}, {"01234567", true}, {:async, 1})
+    {[{1, 4, 1, ^block}, {0, 0, 1, "0123"}], c} = out(c)
+    {[], c} = Connection.take_events(c)
+
+    c = Connection.worker_done(c, 1)
+    assert {[], c} = out(c)
+    assert Connection.active(c) == 1
+    assert c.streams[1].worker_done
+    assert c.streams[1].job != nil
+    c
+  end
+
+  test "send_one failure after worker_done resets with INTERNAL_ERROR when end_sent is false" do
+    c = queued_worker_done_stream(true)
+    streams = Map.update!(c.streams, 1, &%{&1 | st: :ssHalfClosedLocal})
+    c = Connection.input(%{c | streams: streams}, H2Raw.frame(:window_update, 0, 1, <<100::32>>))
+
+    {fs, c} = out(c)
+    assert {3, 0, 1, <<2::32>>} in fs
+    {events, c} = Connection.take_events(c)
+    assert {:reply, {:async, 1}, {:error, :closed}} in events
+    assert {:cancel, 1} in events
+    assert Connection.active(c) == 0
+  end
+
+  test "send_one failure after worker_done resets with NO_ERROR when end_sent is true and body open" do
+    c = queued_worker_done_stream(false)
+    streams = Map.update!(c.streams, 1, &%{&1 | st: :ssHalfClosedLocal, end_sent: true})
+    c = Connection.input(%{c | streams: streams}, H2Raw.frame(:window_update, 0, 1, <<100::32>>))
+
+    {fs, c} = out(c)
+    assert {3, 0, 1, <<0::32>>} in fs
+    {events, c} = Connection.take_events(c)
+    assert {:reply, {:async, 1}, {:error, :closed}} in events
+    assert {:cancel, 1} in events
+    assert Connection.active(c) == 0
+  end
+
+  test "peer RST_STREAM while worker_done is set fails the job without echoing RST_STREAM" do
+    c = queued_worker_done_stream(true)
+    c = Connection.input(c, H2Raw.frame(:rst_stream, 0, 1, <<8::32>>))
+
+    {fs, c} = out(c)
+    refute Enum.any?(fs, &match?({3, _, 1, _}, &1))
+    {events, c} = Connection.take_events(c)
+    assert {:reply, {:async, 1}, {:error, :closed}} in events
+    assert {:cancel, 1} in events
+    assert Connection.active(c) == 0
+  end
 end
