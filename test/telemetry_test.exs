@@ -126,6 +126,11 @@ defmodule MuroPlug.TelemetryTest do
       send_resp(conn, 200, body)
     end
 
+    # Answers with a small async `send_resp/4` without reading the request body.
+    defp route(%{method: "POST", request_path: "/early"} = conn, _opts) do
+      send_resp(conn, 201, "early")
+    end
+
     defp route(%{request_path: "/chunks"} = conn, _opts) do
       conn = send_chunked(conn, 200)
       {:ok, conn} = chunk(conn, "aa")
@@ -566,6 +571,102 @@ defmodule MuroPlug.TelemetryTest do
       assert meta.http_version == :"HTTP/2"
       assert meas.req_body_bytes == 0
       assert meas.resp_body_bytes == 2
+      quiet(filter)
+    end
+
+    test "a small async send_resp on a POST with an open request body reports status and bytes" do
+      port = serve({H2App, test: self()})
+      filter = plug_filter(H2App)
+
+      # Fast path: default window, HEADERS+DATA and worker_done's RST_STREAM
+      # flush together when drain_batch picks up :span_stop.
+      c = H2Raw.connect(port)
+      c = H2Raw.headers(c, 1, H2Raw.get_fields("/early", [], method: "POST"), end_stream: false)
+      assert_receive {:h2, _worker}, 2_000
+      assert {:ok, %{status: 201, body: "early"}, c} = H2Raw.response(c, 1)
+
+      assert {{:rst_stream, 0, 1, <<0::32>>}, _c} =
+               H2Raw.await(c, &match?({:rst_stream, _, 1, _}, &1))
+
+      %{stop: stop, stop_meas: meas} = pair!(await_events(filter, 2))
+      assert stop.http_version == :"HTTP/2"
+      assert stop.status == 201
+      assert stop.conn.status == 201
+      refute Map.has_key?(stop, :error)
+      assert meas.req_body_bytes == 0
+      assert meas.resp_body_bytes == 5
+
+      # Deferred path: small stream window parks the async body so worker_done
+      # runs first, then WINDOW_UPDATE finishes the DATA and queues RST_STREAM
+      # NO_ERROR in the same flush as the async reply.
+      c = H2Raw.connect(port, settings: [{4, 2}])
+      c = %{c | auto_window: false}
+      c = H2Raw.headers(c, 1, H2Raw.get_fields("/early", [], method: "POST"), end_stream: false)
+      assert_receive {:h2, worker}, 2_000
+      mon = Process.monitor(worker)
+      assert_receive {:DOWN, ^mon, :process, ^worker, reason}, 2_000
+      assert reason in [:normal, :noproc]
+      {part, c} = await_h2_data(c)
+      assert part == "ea"
+      # Round-trip a PING so :span_stop (queued before :DOWN) has been applied.
+      :ok = H2Raw.ping(c, "12345678")
+      assert {{:ping, 1, 0, "12345678"}, c} = H2Raw.await(c, &match?({:ping, 1, 0, _}, &1))
+
+      :ok = H2Raw.window_update(c, 1, 100)
+      {rest, c} = await_h2_data(c)
+      assert rest == "rly"
+
+      assert {{:rst_stream, 0, 1, <<0::32>>}, _c} =
+               H2Raw.await(c, &match?({:rst_stream, _, 1, _}, &1))
+
+      %{stop: stop2, stop_meas: meas2} = pair!(await_events(filter, 2))
+      assert stop2.http_version == :"HTTP/2"
+      assert stop2.status == 201
+      assert stop2.conn.status == 201
+      refute Map.has_key?(stop2, :error)
+      assert meas2.req_body_bytes == 0
+      assert meas2.resp_body_bytes == 5
+      quiet(filter)
+    end
+
+    test "a failed deferred async send resets the stream so idle timeout closes the connection" do
+      port = serve({H2App, test: self()}, idle_timeout: 120)
+      filter = plug_filter(H2App)
+      c = H2Raw.connect(port, settings: [{4, 8}])
+      c = %{c | auto_window: false}
+      c = H2Raw.headers(c, 1, H2Raw.get_fields("/partial_closed"), end_stream: true)
+      assert_receive {:h2, worker}, 2_000
+      mon = Process.monitor(worker)
+      assert_receive {:partial, session}, 2_000
+      assert_receive {:DOWN, ^mon, :process, ^worker, reason}, 2_000
+      assert reason in [:normal, :noproc]
+      {payload, c} = await_h2_data(c)
+      written = byte_size(payload)
+      assert written == 8
+      # Round-trip a PING so the session has applied the worker's exit
+      # before the state is rewritten.
+      :ok = H2Raw.ping(c, "12345678")
+      assert {{:ping, 1, 0, "12345678"}, c} = H2Raw.await(c, &match?({:ping, 1, 0, _}, &1))
+
+      :sys.replace_state(session, fn {socket, %{conn: conn} = s} ->
+        stream = Map.fetch!(conn.streams, 1)
+        true = stream.worker_done
+        streams = Map.put(conn.streams, 1, %{stream | st: :ssHalfClosedLocal})
+        {socket, %{s | conn: %{conn | streams: streams}}}
+      end)
+
+      :ok = H2Raw.window_update(c, 1, 1_000)
+
+      assert {{:rst_stream, 0, 1, <<2::32>>}, c} =
+               H2Raw.await(c, &match?({:rst_stream, _, 1, _}, &1))
+
+      %{stop: stop, stop_meas: meas} = pair!(await_events(filter, 2))
+      assert stop.status == 200
+      refute Map.has_key?(stop, :error)
+      assert meas.resp_body_bytes == written
+
+      assert {:closed, frames, _c} = H2Raw.drain(c, [], 2_000)
+      assert H2Raw.goaway_code(frames) == 0
       quiet(filter)
     end
 

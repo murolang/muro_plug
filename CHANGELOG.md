@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+* Cut per-request HTTP/2 process hops, socket writes, and host overhead
+  while keeping every protocol decision in the checked books and keeping
+  telemetry spans, shutdown behavior, and the public API unchanged:
+  * Run `MuroPlug.H2.Session` in a dedicated receive loop using
+    `{active, 100}` socket reads (with `:sys` callbacks preserved) and
+    drain queued worker writes/completions before flushing the socket so
+    concurrent responses leave in batched writes instead of one write per
+    stream.
+  * Send small (`<= 16_384` byte) complete `send_resp/4` responses
+    asynchronously without blocking the worker on a synchronous reply,
+    drop the per-request `:muro_h2_go` startup handshake, unlink workers
+    after reporting clean span stops, and pass the cached per-second
+    `Date` header value from the session to avoid per-worker cache misses.
+  * Maintain a per-connection HPACK response encoder dynamic table
+    (`MuroPlug.H2.Headers.EncTable`) bounded by the peer's
+    `SETTINGS_HEADER_TABLE_SIZE` (capped at 4,096 octets) with RFC 7541
+    section 4.2 size-update tracking and never-indexed handling for
+    sensitive headers, using `MuroPlug.H2.Hpack` for every sizing,
+    eviction, ring-slot, static-table, and integer-encoding decision.
+  * Replace O(N) active-stream counting and closed-stream sweeps in
+    `MuroPlug.H2.Connection` with O(1) bookkeeping, add direct fast paths
+    for single-frame headers/small responses, combine small HEADERS+DATA
+    pairs into a single flat binary, extract connection queues in one
+    struct update, and construct `Plug.Conn` directly in
+    `MuroPlug.H2.Worker` without allocating a throwaway `URI`.
+  * Expand `Mix.Tasks.Compile.MuroInline` inlining budgets and include
+    `MuroPlug.H2.Frame.octetWord/5` and `MuroPlug.H2.Hpack.prefixMax/1`
+    so hot book helpers fold into their callers without modifying any
+    emitted book module.
+
 ## 0.3.0 - 2026-12-15
 
 * Depend on `muro_http` (`runtime: false`) instead of keeping vendored

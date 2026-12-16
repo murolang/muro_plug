@@ -11,40 +11,79 @@ defmodule MuroPlug.H2.Worker do
   alias MuroPlug.Telemetry
 
   @doc """
-  The `Plug.Conn` for `args`, owned by `pid`.
+  The `Plug.Conn` for a request, before `owner` is bound to the worker pid.
 
-  Called in the session process before the worker runs, so the request
-  span can carry the conn from the moment it starts.
+  Built in the session process so the request span can carry the conn from
+  the moment it starts.
   """
-  @spec open(pid(), map()) :: Plug.Conn.t()
-  def open(pid, %{req: req} = args) when is_pid(pid) do
+  @spec open(
+          map(),
+          pid(),
+          term(),
+          map(),
+          map(),
+          atom(),
+          binary(),
+          :inet.port_number(),
+          integer(),
+          binary()
+        ) :: Plug.Conn.t()
+  def open(req, session, socket, peer, sock, scheme_atom, host, port, date_sec, date) do
     payload = %Adapter{
-      session: args.session,
+      session: session,
       sid: req.sid,
-      socket: args.socket,
-      peer: args.peer,
-      sock: args.sock,
+      socket: socket,
+      peer: peer,
+      sock: sock,
       method: req.method,
       head: req.method == "HEAD",
-      body: if(req.end_stream, do: :done, else: :open)
+      body: if(req.end_stream, do: :done, else: :open),
+      date_sec: date_sec,
+      date: date
     }
 
-    build_conn(payload, req, args, pid)
+    {path, query} = split_target(req.path)
+
+    %Plug.Conn{
+      adapter: {Adapter, payload},
+      host: host,
+      method: req.method,
+      path_info: split_path(path),
+      port: port,
+      remote_ip: peer.address,
+      query_string: query,
+      req_headers: req.headers,
+      request_path: path,
+      scheme: scheme_atom
+    }
   end
 
   @doc "Run the Plug for a conn the session already built. Reports the span back."
-  @spec run(map()) :: :ok
-  def run(%{conn: conn, plug: {mod, opts}, session: session}) do
-    Telemetry.reset_bytes()
+  @spec run(Plug.Conn.t(), module(), term(), pid(), pos_integer()) :: :ok
+  def run(conn0, mod, opts, session, sid) do
+    conn = %{conn0 | owner: self()}
 
     try do
       case call(conn, mod, opts) do
-        {:ok, conn} ->
-          unsent = conn.state in [:unset, :upgraded]
-          conn = finish(conn, payload(conn))
-          report = stop_report(conn)
-          report = if unsent, do: Map.put(report, :error, :unsent), else: report
-          send(session, {:muro_h2, :span_stop, self(), report})
+        {:ok, %Plug.Conn{state: :sent} = resp_conn} ->
+          send(
+            session,
+            {:muro_h2, :span_stop, self(), sid, resp_conn, Telemetry.resp_bytes(), nil}
+          )
+
+          Process.unlink(session)
+
+        {:ok, resp_conn} ->
+          unsent = is_struct(resp_conn, Plug.Conn) and resp_conn.state in [:unset, :upgraded]
+          resp_conn = finish(resp_conn, payload(conn))
+          err = if unsent, do: :unsent, else: nil
+
+          send(
+            session,
+            {:muro_h2, :span_stop, self(), sid, resp_conn, Telemetry.resp_bytes(), err}
+          )
+
+          Process.unlink(session)
 
         {:raised, kind, reason, stack} ->
           {kind, reason, stack} = unwrap(kind, reason, stack)
@@ -55,7 +94,7 @@ defmodule MuroPlug.H2.Worker do
           # that exit ends the span as `:stop` with `error: :closed`.
           send(
             session,
-            {:muro_h2, :span_exception, self(), kind, reason, stack, %{conn: conn}}
+            {:muro_h2, :span_exception, self(), sid, kind, reason, stack, conn}
           )
 
           failed(payload(conn), kind, reason, stack)
@@ -66,7 +105,7 @@ defmodule MuroPlug.H2.Worker do
 
         send(
           session,
-          {:muro_h2, :span_exception, self(), kind, reason, stack, %{conn: conn}}
+          {:muro_h2, :span_exception, self(), sid, kind, reason, stack, conn}
         )
 
         :erlang.raise(kind, reason, stack)
@@ -76,14 +115,6 @@ defmodule MuroPlug.H2.Worker do
   end
 
   defp payload(%Plug.Conn{adapter: {Adapter, payload}}), do: payload
-
-  defp stop_report(%Plug.Conn{} = conn) do
-    %{conn: conn, resp_body_bytes: Telemetry.resp_bytes()}
-  end
-
-  defp stop_report(_other) do
-    %{resp_body_bytes: Telemetry.resp_bytes()}
-  end
 
   defp call(conn, mod, opts) do
     {:ok, mod.call(conn, opts)}
@@ -98,19 +129,12 @@ defmodule MuroPlug.H2.Worker do
 
   defp finish(%Plug.Conn{state: :chunked, adapter: {Adapter, p}} = conn, _payload) do
     _ = Adapter.finish_chunked(p)
-    flush_sent()
     conn
   end
 
-  defp finish(%Plug.Conn{state: :sent} = conn, _payload) do
-    flush_sent()
-    conn
-  end
+  defp finish(%Plug.Conn{state: :sent} = conn, _payload), do: conn
 
-  defp finish(%Plug.Conn{state: :file} = conn, _payload) do
-    flush_sent()
-    conn
-  end
+  defp finish(%Plug.Conn{state: :file} = conn, _payload), do: conn
 
   defp finish(%Plug.Conn{state: :upgraded} = conn, payload) do
     # `upgrade/3` is refused by the adapter, so this is a Plug that set
@@ -180,32 +204,15 @@ defmodule MuroPlug.H2.Worker do
   # A bare status answer: no body.
   defp reply_status(payload, status) do
     _ = Adapter.send_resp(payload, status, [], "")
-    flush_sent()
-  end
-
-  defp flush_sent do
-    receive do
-      {:plug_conn, :sent} -> flush_sent()
-    after
-      0 -> :ok
-    end
+    :ok
   end
 
   ## Plug.Conn
 
-  defp build_conn(payload, req, args, owner) do
-    {host, port} = host_port(req.authority, args.sock)
-    {path, query} = split_target(req.path)
-
-    uri = %URI{scheme: args.scheme, host: host, port: port, path: path, query: query}
-
-    {Adapter, payload}
-    |> Plug.Conn.Adapter.conn(req.method, uri, args.peer.address, req.headers)
-    |> Map.put(:owner, owner)
-  end
-
   # `:path` is the request target (RFC 9113 8.3.1): `*` for OPTIONS, else
   # an absolute path with an optional query.
+  defp split_target("/"), do: {"/", ""}
+
   defp split_target(target) do
     case :binary.split(target, "?") do
       [path] -> {path, ""}
@@ -213,16 +220,23 @@ defmodule MuroPlug.H2.Worker do
     end
   end
 
-  defp host_port(nil, sock), do: {sock.address |> :inet.ntoa() |> to_string(), sock.port}
+  defp split_path("/"), do: []
 
-  defp host_port("[" <> _ = v, sock) do
+  defp split_path(path) do
+    for segment <- :binary.split(path, "/", [:global]), segment != "", do: segment
+  end
+
+  @doc false
+  def host_port(nil, sock), do: {sock.address |> :inet.ntoa() |> to_string(), sock.port}
+
+  def host_port("[" <> _ = v, sock) do
     case :binary.split(v, "]:") do
       [h, p] -> {h <> "]", port(p, sock.port)}
       [h] -> {h, sock.port}
     end
   end
 
-  defp host_port(v, sock) do
+  def host_port(v, sock) do
     case :binary.split(v, ":") do
       [h, p] -> {h, port(p, sock.port)}
       [h] -> {h, sock.port}

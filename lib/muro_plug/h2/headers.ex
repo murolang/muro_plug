@@ -13,15 +13,18 @@ defmodule MuroPlug.H2.Headers do
   # `http2/h2sem.muro` in `muro_http` (`MuroPlug.H2.Sem`) judges each decoded
   # field and the whole block (RFC 9113 section 8).
   #
-  # The response encoder is stateless: every field is an indexed field of
-  # the static table, or a literal that is not added to a dynamic table
-  # (and never indexed for credentials). A peer's
-  # `SETTINGS_HEADER_TABLE_SIZE` therefore never has to be tracked, and a
-  # rejected block cannot move any table.
+  # Response encoding maintains a per-connection `EncTable` bounded by
+  # the peer's `SETTINGS_HEADER_TABLE_SIZE` (and capped at 4 096 octets).
+  # Every sizing, eviction, ring-slot, static-table, and integer-encoding
+  # decision comes from `MuroPlug.H2.Hpack`. Sensitive fields are always
+  # encoded as never-indexed literals and are never stored in `EncTable`.
+  # `encode/1` remains as a stateless encoder for standalone callers.
 
   alias MuroPlug.H2.{Hpack, Sem}
 
   @max_string 65_536 |> div(2)
+  @max_enc_table 4_096
+  @max_index_entry 512
 
   defmodule Table do
     @moduledoc false
@@ -32,11 +35,64 @@ defmodule MuroPlug.H2.Headers do
     @type t :: %__MODULE__{}
   end
 
+  defmodule EncTable do
+    @moduledoc false
+    # The encoder's dynamic table, bounded by the peer's
+    # `SETTINGS_HEADER_TABLE_SIZE` (capped at `@max_enc_table`).
+    # `ents` is the FIFO ring of `{name, value, octets, seq}` keyed by
+    # ring slot; `by_pair` maps `{name, value}` to the newest live `seq`.
+    # `min_cap` and `cap_dirty` track RFC 7541 section 4.2 size updates
+    # to emit at the start of the next header block.
+    defstruct ents: %{},
+              by_pair: %{},
+              top: 0,
+              count: 0,
+              used: 0,
+              cap: 0,
+              slots: 0,
+              seq: 0,
+              min_cap: nil,
+              cap_dirty: false
+
+    @type t :: %__MODULE__{}
+  end
+
   @doc "An empty decoder table for `SETTINGS_HEADER_TABLE_SIZE` `limit`."
   @spec new_table(non_neg_integer()) :: Table.t()
   def new_table(limit) do
     slots = Hpack.ringSlots(limit)
     %Table{limit: limit, cap: limit, slots: slots, top: max(slots - 1, 0)}
+  end
+
+  @doc "An empty encoder table for a peer `SETTINGS_HEADER_TABLE_SIZE` `limit`."
+  @spec new_enc_table(non_neg_integer()) :: EncTable.t()
+  def new_enc_table(limit) do
+    cap = min(limit, @max_enc_table)
+    slots = Hpack.ringSlots(@max_enc_table)
+    %EncTable{cap: cap, slots: slots, top: max(slots - 1, 0)}
+  end
+
+  @doc "Apply a peer `SETTINGS_HEADER_TABLE_SIZE` update to the encoder table."
+  @spec resize_enc_table(EncTable.t(), non_neg_integer()) :: EncTable.t()
+  def resize_enc_table(%EncTable{} = t, peer_limit) do
+    new_cap = min(peer_limit, @max_enc_table)
+
+    if new_cap == t.cap do
+      t
+    else
+      min_cap =
+        if new_cap < t.cap do
+          case t.min_cap do
+            nil -> new_cap
+            prev -> min(prev, new_cap)
+          end
+        else
+          t.min_cap
+        end
+
+      t = %{t | cap: new_cap, min_cap: min_cap, cap_dirty: true}
+      enc_evict_while(t, fn cur -> Hpack.overCap(cur.used, cur.cap) end)
+    end
   end
 
   ## Decoding
@@ -54,67 +110,158 @@ defmodule MuroPlug.H2.Headers do
   """
   @spec decode(Table.t(), binary(), :mRequest | :mTrailer, boolean(), pos_integer()) ::
           {:ok, Table.t(), fields(), tuple()} | {:error, non_neg_integer()}
-  def decode(%Table{} = table, block, mode, keep, max_fields) when is_binary(block) do
-    walk(table, block, 0, byte_size(block), false, mode, keep, max_fields, [], 0, Sem.hsInit())
+  def decode(%Table{} = table, block, mode, true, max_fields) when is_binary(block) do
+    walk_keep(table, block, 0, byte_size(block), false, mode, max_fields, [], 0, Sem.hsInit())
   end
 
-  defp walk(table, _block, off, size, _seen, _mode, _keep, _max, acc, _n, hs) when off >= size,
+  def decode(%Table{} = table, block, _mode, false, _max_fields) when is_binary(block) do
+    walk_drop(table, block, 0, byte_size(block), false)
+  end
+
+  defp walk_keep(table, _block, off, size, _seen, _mode, _max, acc, _n, hs) when off >= size,
     do: {:ok, table, :lists.reverse(acc), hs}
 
-  defp walk(table, block, off, size, seen, mode, keep, max, acc, n, hs) do
+  defp walk_keep(table, block, off, size, seen, mode, max, acc, n, hs) do
     fld = Hpack.parseField(block, off, table.count, table.limit, seen)
 
     case Hpack.fldSt(fld) do
-      0 -> field(table, block, off, size, seen, mode, keep, max, acc, n, hs, fld)
-      st -> {:error, Hpack.h2Code(st)}
-    end
-  end
+      0 ->
+        rep = Hpack.fldRep(fld)
+        idx = Hpack.fldIdx(fld)
+        next = Hpack.fldNext(fld)
 
-  defp field(table, block, off, size, seen, mode, keep, max, acc, n, hs, fld) do
-    rep = Hpack.fldRep(fld)
-    idx = Hpack.fldIdx(fld)
-
-    with {:ok, table, kept} <- apply_field(table, block, fld, rep, idx, keep, n, max) do
-      {acc, n, hs} =
-        case kept do
-          nil ->
-            {acc, n, hs}
-
-          {name, value} ->
-            {[{name, value} | acc], n + 1, Sem.fieldStep(mode, hs, name, value)}
+        if next <= off or next > size do
+          {:error, 9}
+        else
+          step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, rep, idx, next)
         end
 
-      next = Hpack.fldNext(fld)
-
-      if next <= off or next > size do
-        {:error, 9}
-      else
-        walk(table, block, next, size, Hpack.seenAfter(seen, fld), mode, keep, max, acc, n, hs)
-      end
+      st ->
+        {:error, Hpack.h2Code(st)}
     end
   end
 
-  # A dynamic table size update (representation 2).
-  defp apply_field(table, _block, _fld, 2, new_cap, _keep, _n, _max),
-    do: {:ok, set_cap(table, new_cap), nil}
+  # Dynamic table size update (representation 2).
+  defp step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, 2, new_cap, next) do
+    walk_keep(
+      set_cap(table, new_cap),
+      block,
+      next,
+      size,
+      Hpack.seenAfter(seen, fld),
+      mode,
+      max,
+      acc,
+      n,
+      hs
+    )
+  end
 
-  defp apply_field(_table, _block, _fld, _rep, _idx, true, n, max) when n >= max,
-    do: {:error, 11}
+  defp step_keep(_table, _block, _size, _seen, _mode, max, _acc, n, _hs, _fld, _rep, _idx, _next)
+       when n >= max,
+       do: {:error, 11}
 
-  defp apply_field(table, block, fld, rep, idx, keep, _n, _max) do
-    with {:ok, name, value} <- indexed(table, rep, idx),
-         {:ok, name} <- literal_name(block, fld, rep, idx, name),
-         {:ok, value} <- literal_value(block, fld, rep, value),
-         {:ok, table} <- insert(table, rep, name, value) do
-      if keep, do: {:ok, table, {name, value}}, else: {:ok, table, nil}
+  # Indexed field (representation 0): the common case on warm connections.
+  defp step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, 0, idx, next) do
+    case lookup(table, idx) do
+      {:ok, name, value} ->
+        walk_keep(
+          table,
+          block,
+          next,
+          size,
+          Hpack.seenAfter(seen, fld),
+          mode,
+          max,
+          [{name, value} | acc],
+          n + 1,
+          Sem.fieldStep(mode, hs, name, value)
+        )
+
+      {:error, _} = err ->
+        err
     end
   end
 
-  # Indexed field (rep 0), or a literal that names an indexed entry.
-  defp indexed(table, rep, idx) when rep == 0 or idx != 0, do: lookup(table, idx)
-  defp indexed(_table, _rep, _idx), do: {:ok, nil, nil}
+  # Literal field (representations 1, 3, 4).
+  defp step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, rep, idx, next) do
+    with {:ok, name} <- field_name(table, block, fld, idx),
+         {:ok, value} <-
+           string(
+             block,
+             Hpack.fldValueOff(fld),
+             Hpack.fldValueLen(fld),
+             Hpack.fldValueHuff(fld)
+           ) do
+      table = if rep == 1, do: add(table, name, value), else: table
 
-  defp literal_name(block, fld, rep, 0, _name) when rep != 0,
+      walk_keep(
+        table,
+        block,
+        next,
+        size,
+        Hpack.seenAfter(seen, fld),
+        mode,
+        max,
+        [{name, value} | acc],
+        n + 1,
+        Sem.fieldStep(mode, hs, name, value)
+      )
+    end
+  end
+
+  defp walk_drop(table, _block, off, size, _seen) when off >= size,
+    do: {:ok, table, [], Sem.hsInit()}
+
+  defp walk_drop(table, block, off, size, seen) do
+    fld = Hpack.parseField(block, off, table.count, table.limit, seen)
+
+    case Hpack.fldSt(fld) do
+      0 ->
+        rep = Hpack.fldRep(fld)
+        idx = Hpack.fldIdx(fld)
+        next = Hpack.fldNext(fld)
+
+        if next <= off or next > size do
+          {:error, 9}
+        else
+          case step_drop(table, block, fld, rep, idx) do
+            {:ok, table} ->
+              walk_drop(table, block, next, size, Hpack.seenAfter(seen, fld))
+
+            {:error, _} = err ->
+              err
+          end
+        end
+
+      st ->
+        {:error, Hpack.h2Code(st)}
+    end
+  end
+
+  defp step_drop(table, _block, _fld, 2, new_cap), do: {:ok, set_cap(table, new_cap)}
+
+  defp step_drop(table, _block, _fld, 0, idx) do
+    case lookup(table, idx) do
+      {:ok, _name, _value} -> {:ok, table}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp step_drop(table, block, fld, rep, idx) do
+    with {:ok, name} <- field_name(table, block, fld, idx),
+         {:ok, value} <-
+           string(
+             block,
+             Hpack.fldValueOff(fld),
+             Hpack.fldValueLen(fld),
+             Hpack.fldValueHuff(fld)
+           ) do
+      {:ok, if(rep == 1, do: add(table, name, value), else: table)}
+    end
+  end
+
+  defp field_name(_table, block, fld, 0),
     do:
       string(
         block,
@@ -123,48 +270,39 @@ defmodule MuroPlug.H2.Headers do
         Hpack.fldNameHuff(fld)
       )
 
-  defp literal_name(_block, _fld, _rep, _idx, name), do: {:ok, name}
-
-  defp literal_value(block, fld, rep, _value) when rep != 0,
-    do:
-      string(
-        block,
-        Hpack.fldValueOff(fld),
-        Hpack.fldValueLen(fld),
-        Hpack.fldValueHuff(fld)
-      )
-
-  defp literal_value(_block, _fld, _rep, value), do: {:ok, value}
-
-  defp insert(table, 1, name, value), do: {:ok, add(table, name, value)}
-  defp insert(table, _rep, _name, _value), do: {:ok, table}
+  defp field_name(table, _block, _fld, idx) do
+    case lookup(table, idx) do
+      {:ok, name, _value} -> {:ok, name}
+      {:error, _} = err -> err
+    end
+  end
 
   defp string(block, off, len, 0), do: {:ok, binary_part(block, off, len)}
 
   defp string(_block, _off, len, _huff) when len > @max_string, do: {:error, 9}
 
   defp string(block, off, len, _huff) do
-    {st, acc} =
-      block
-      |> binary_part(off, len)
-      |> :binary.bin_to_list()
-      |> Enum.reduce({Hpack.hdStart(), []}, fn b, {st, acc} ->
-        st = Hpack.huffOctet(st, b)
+    huff_decode(binary_part(block, off, len), Hpack.hdStart(), <<>>)
+  end
 
-        acc =
-          case Hpack.hdCount(st) do
-            0 -> acc
-            1 -> [Hpack.hdSym1(st) | acc]
-            _ -> [Hpack.hdSym2(st), Hpack.hdSym1(st) | acc]
-          end
-
-        {st, acc}
-      end)
-
+  defp huff_decode(<<>>, st, acc) do
     case Hpack.huffEnd(st) do
-      0 -> {:ok, acc |> :lists.reverse() |> :erlang.list_to_binary()}
+      0 -> {:ok, acc}
       _ -> {:error, 9}
     end
+  end
+
+  defp huff_decode(<<b, rest::binary>>, st, acc) do
+    st = Hpack.huffOctet(st, b)
+
+    acc =
+      case Hpack.hdCount(st) do
+        0 -> acc
+        1 -> <<acc::binary, Hpack.hdSym1(st)>>
+        _ -> <<acc::binary, Hpack.hdSym1(st), Hpack.hdSym2(st)>>
+      end
+
+    huff_decode(rest, st, acc)
   end
 
   # A static entry, a dynamic one, or a connection COMPRESSION_ERROR.
@@ -241,38 +379,191 @@ defmodule MuroPlug.H2.Headers do
 
   ## Encoding
 
-  @sensitive ["authorization", "proxy-authorization", "set-cookie", "cookie"]
-
   @doc """
-  Encode `fields` (lowercase names, `:status` first) as one header block.
+  Encode `fields` (lowercase names, `:status` first) as one header block
+  using the connection's encoder dynamic table.
   """
-  @spec encode(fields()) :: binary()
-  def encode(fields) do
-    fields |> Enum.map(&encode_field/1) |> IO.iodata_to_binary()
+  @spec encode_with_table(EncTable.t(), fields()) :: {EncTable.t(), binary()}
+  def encode_with_table(%EncTable{cap_dirty: false} = t, fields) do
+    encode_fields_with_table(t, fields, <<>>)
   end
 
-  defp encode_field({name, value}) do
-    case Hpack.staticFull(name, value) do
-      0 -> literal(name, value)
-      idx -> int(idx, 7, 128)
+  def encode_with_table(%EncTable{cap_dirty: true, cap: cap, min_cap: min_cap} = t, fields) do
+    acc =
+      if min_cap != nil and min_cap < cap do
+        <<>>
+        |> then(&encode_int(min_cap, 5, 32, &1))
+        |> then(&encode_int(cap, 5, 32, &1))
+      else
+        encode_int(cap, 5, 32, <<>>)
+      end
+
+    encode_fields_with_table(%{t | min_cap: nil, cap_dirty: false}, fields, acc)
+  end
+
+  defp encode_fields_with_table(t, [], acc), do: {t, acc}
+
+  defp encode_fields_with_table(t, [{name, value} | rest], acc) do
+    {t, acc} = encode_field_with_table(t, name, value, acc)
+    encode_fields_with_table(t, rest, acc)
+  end
+
+  # `:status` is always the first response header and almost always hits
+  # the static table (200/204/304/400/404/500).
+  defp encode_field_with_table(t, ":status", value, acc) do
+    case Hpack.staticFull(":status", value) do
+      0 -> encode_dynamic_or_literal(t, ":status", value, acc)
+      idx -> {t, encode_int(idx, 7, 128, acc)}
     end
   end
+
+  defp encode_field_with_table(t, name, value, acc) do
+    case Map.get(t.by_pair, {name, value}) do
+      entry_seq when is_integer(entry_seq) ->
+        idx = Hpack.staticCount() + 1 + (t.seq - entry_seq)
+        {t, encode_int(idx, 7, 128, acc)}
+
+      nil ->
+        case Hpack.staticFull(name, value) do
+          0 -> encode_miss(t, name, value, acc)
+          idx -> {t, encode_int(idx, 7, 128, acc)}
+        end
+    end
+  end
+
+  defp encode_dynamic_or_literal(t, name, value, acc) do
+    case Map.get(t.by_pair, {name, value}) do
+      entry_seq when is_integer(entry_seq) ->
+        idx = Hpack.staticCount() + 1 + (t.seq - entry_seq)
+        {t, encode_int(idx, 7, 128, acc)}
+
+      nil ->
+        encode_miss(t, name, value, acc)
+    end
+  end
+
+  defp encode_miss(t, name, value, acc) do
+    if sensitive?(name) do
+      {t, encode_literal_tag(name, value, 16, 4, acc)}
+    else
+      nlen = byte_size(name)
+      vlen = byte_size(value)
+      e = Hpack.entryOctets(nlen, vlen)
+
+      if t.cap > 0 and nlen + vlen <= @max_index_entry and Hpack.entryFits(e, t.cap) do
+        acc = encode_literal_tag(name, value, 64, 6, acc)
+        {enc_add(t, name, value, e), acc}
+      else
+        {t, encode_literal_tag(name, value, 0, 4, acc)}
+      end
+    end
+  end
+
+  defp enc_evict(%EncTable{count: 0} = t), do: t
+
+  defp enc_evict(%EncTable{} = t) do
+    o = Hpack.ringOldest(t.top, t.count, t.slots)
+    {{name, value, size, entry_seq}, ents} = Map.pop!(t.ents, o)
+
+    by_pair =
+      case Map.get(t.by_pair, {name, value}) do
+        ^entry_seq -> Map.delete(t.by_pair, {name, value})
+        _ -> t.by_pair
+      end
+
+    %{
+      t
+      | ents: ents,
+        by_pair: by_pair,
+        used: Hpack.evictOne(t.used, size),
+        count: t.count - 1
+    }
+  end
+
+  defp enc_evict_while(%EncTable{count: 0} = t, _pred), do: t
+
+  defp enc_evict_while(%EncTable{} = t, pred),
+    do: if(pred.(t), do: enc_evict_while(enc_evict(t), pred), else: t)
+
+  defp enc_add(%EncTable{} = t, name, value, e) do
+    t =
+      t
+      |> enc_evict_while(fn cur -> Hpack.mustEvict(cur.used, e, cur.cap) end)
+      |> enc_evict_while(fn cur -> cur.count >= cur.slots end)
+
+    top = Hpack.ringNext(t.top, t.slots)
+    seq = t.seq + 1
+
+    %{
+      t
+      | top: top,
+        ents: Map.put(t.ents, top, {name, value, e, seq}),
+        by_pair: Map.put(t.by_pair, {name, value}, seq),
+        count: t.count + 1,
+        used: t.used + e,
+        seq: seq
+    }
+  end
+
+  @doc """
+  Encode `fields` (lowercase names, `:status` first) as one stateless header block.
+  """
+  @spec encode(fields()) :: binary()
+  def encode(fields), do: encode_fields(fields, <<>>)
+
+  @doc false
+  @spec encode_field(binary(), binary(), binary()) :: binary()
+  def encode_field(name, value, acc) do
+    case Hpack.staticFull(name, value) do
+      0 -> encode_literal(name, value, acc)
+      idx -> encode_int(idx, 7, 128, acc)
+    end
+  end
+
+  defp encode_fields([], acc), do: acc
+
+  defp encode_fields([{name, value} | rest], acc),
+    do: encode_fields(rest, encode_field(name, value, acc))
 
   # Literal, not indexed (rep 4), or never indexed (rep 3) for fields an
   # intermediary must not index.
-  defp literal(name, value) do
-    {prefix, tag} = if name in @sensitive, do: {4, 16}, else: {4, 0}
+  defp encode_literal(name, value, acc) do
+    tag = if sensitive?(name), do: 16, else: 0
+    encode_literal_tag(name, value, tag, 4, acc)
+  end
 
+  defp encode_literal_tag(name, value, tag, prefix, acc) do
     case Hpack.staticNameIx(name) do
-      0 -> [int(0, prefix, tag), raw(name), raw(value)]
-      ix -> [int(ix, prefix, tag), raw(value)]
+      0 ->
+        acc = encode_int(0, prefix, tag, acc)
+        acc = encode_int(byte_size(name), 7, 0, acc)
+        acc = <<acc::binary, name::binary>>
+        acc = encode_int(byte_size(value), 7, 0, acc)
+        <<acc::binary, value::binary>>
+
+      ix ->
+        acc = encode_int(ix, prefix, tag, acc)
+        acc = encode_int(byte_size(value), 7, 0, acc)
+        <<acc::binary, value::binary>>
     end
   end
 
-  defp raw(s), do: [int(byte_size(s), 7, 0), s]
+  defp sensitive?("authorization"), do: true
+  defp sensitive?("proxy-authorization"), do: true
+  defp sensitive?("set-cookie"), do: true
+  defp sensitive?("cookie"), do: true
+  defp sensitive?(_), do: false
 
-  defp int(v, n, tag) do
-    len = Hpack.intLen(v, n)
-    for i <- 0..(len - 1), into: <<>>, do: <<Hpack.intOctet(v, n, tag, i)>>
+  defp encode_int(v, n, tag, acc) do
+    case Hpack.intLen(v, n) do
+      1 -> <<acc::binary, Hpack.intOctet(v, n, tag, 0)>>
+      2 -> <<acc::binary, Hpack.intOctet(v, n, tag, 0), Hpack.intOctet(v, n, tag, 1)>>
+      len -> encode_int_loop(v, n, tag, 0, len, acc)
+    end
   end
+
+  defp encode_int_loop(_v, _n, _tag, i, len, acc) when i == len, do: acc
+
+  defp encode_int_loop(v, n, tag, i, len, acc),
+    do: encode_int_loop(v, n, tag, i + 1, len, <<acc::binary, Hpack.intOctet(v, n, tag, i)>>)
 end

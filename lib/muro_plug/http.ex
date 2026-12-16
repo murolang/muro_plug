@@ -142,6 +142,22 @@ defmodule MuroPlug.HTTP do
     end
   end
 
+  @doc false
+  @spec date_with_second() :: {integer(), binary()}
+  def date_with_second do
+    now = System.os_time(:second)
+
+    case Process.get(:muro_plug_date) do
+      {^now, _} = hit ->
+        hit
+
+      _ ->
+        hit = {now, imf(:calendar.system_time_to_universal_time(now, :second))}
+        Process.put(:muro_plug_date, hit)
+        hit
+    end
+  end
+
   @days {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
   @months {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
 

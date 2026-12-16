@@ -112,17 +112,18 @@ defmodule Mix.Tasks.Compile.MuroInline do
     scanWh: 1
   ]
 
-  # The compiler's inliner on the whole module. `inline_size` 100
-  # measured faster than the default 24 and the same as 200. Raising
-  # `inline_effort` and `inline_unroll` as well lets the inliner finish
-  # folding the book's word predicates (`muro_u64`, `u64eq`, `wordQ`)
-  # into their callers: they no longer appear as calls per request.
-  @h2_inline [:inline, {:inline_size, 100}, {:inline_effort, 2000}, {:inline_unroll, 3}]
+  # The compiler's inliner on the whole module. Raising `inline_size`
+  # and `inline_effort` (and listing `octetWord/5` and `prefixMax/1`
+  # explicitly) lets the inliner finish folding hot word/range/prefix
+  # helpers (`inRange/3`, `octetWord/5`, `prefixMax/1`, `has/2`,
+  # `muro_u64/1`) into their callers so they no longer appear as local
+  # calls per request.
+  @h2_inline [:inline, {:inline_size, 250}, {:inline_effort, 4000}, {:inline_unroll, 3}]
 
   @books [
     {MuroPlug.Step, "lib/muro_plug/step.ex", [{:inline, @step_inline} | @h2_inline]},
-    {MuroPlug.H2.Frame, "lib/muro_plug/h2/frame.ex", @h2_inline},
-    {MuroPlug.H2.Hpack, "lib/muro_plug/h2/hpack.ex", @h2_inline},
+    {MuroPlug.H2.Frame, "lib/muro_plug/h2/frame.ex", [{:inline, [octetWord: 5]} | @h2_inline]},
+    {MuroPlug.H2.Hpack, "lib/muro_plug/h2/hpack.ex", [{:inline, [prefixMax: 1]} | @h2_inline]},
     {MuroPlug.H2.Sem, "lib/muro_plug/h2/sem.ex", @h2_inline},
     {MuroPlug.Ws.Frame, "lib/muro_plug/ws/frame.ex", @h2_inline},
     {MuroPlug.Ws.Upgrade, "lib/muro_plug/ws/upgrade.ex", @h2_inline},
