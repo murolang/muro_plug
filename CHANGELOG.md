@@ -40,7 +40,8 @@
   from Mix's `:muro_http` dependency path relative to the project root,
   so custom `:deps_path` setups work and generated headers keep
   relative paths.
-* Bump `muro` to `~> 0.28.7` (`muro: "0.28.7"` in `muro.exs`) and
+* Bump `muro` to `~> 0.28.9` (`muro: "0.28.9"` in `muro.exs`, as
+  `muro_http` 0.3.5 requires) and
   regenerate all emitted Elixir modules and ExUnit book tests with
   `mix muro.gen`. `Mix.Tasks.Compile.MuroInline` now compiles the
   WebSocket book modules alongside `MuroPlug.Step` and the HTTP/2 book
