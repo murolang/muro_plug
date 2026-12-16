@@ -281,8 +281,37 @@ defmodule MuroPlug.Adapter do
     read_chunked(p, Chunked.feed(dec, pending), [], 0, len, timeout)
   end
 
+  # Decoded chunked octets held back because one read may return at most
+  # `:length` bytes. They were counted in `Telemetry.add_req/1` when they
+  # were decoded, so handing them out does not count them again.
+  def read_req_body(%__MODULE__{body: {:chunked_tail, rest, more}} = p, opts) do
+    len = Keyword.get(opts, :length, 8_000_000)
+
+    cond do
+      byte_size(rest) > len ->
+        <<h::binary-size(^len), t::binary>> = rest
+        {:more, h, %{p | body: {:chunked_tail, t, more}}}
+
+      more == :done ->
+        {:ok, rest, %{p | body: :done}}
+
+      true ->
+        {:more, rest, %{p | body: more}}
+    end
+  end
+
+  defp read_cl(p, acc, got, 0, len, _step, _timeout) when got > len do
+    <<h::binary-size(^len), t::binary>> = IO.iodata_to_binary(acc)
+    {:more, h, %{p | body: {:buffered, t}}}
+  end
+
   defp read_cl(p, acc, _got, 0, _len, _step, _timeout),
     do: {:ok, IO.iodata_to_binary(acc), %{p | body: :done}}
+
+  defp read_cl(p, acc, got, rem, len, _step, _timeout) when got > len do
+    <<h::binary-size(^len), t::binary>> = IO.iodata_to_binary(acc)
+    {:more, h, %{p | body: {:cl, t, rem}}}
+  end
 
   defp read_cl(p, acc, got, rem, len, _step, _timeout) when got >= len,
     do: {:more, IO.iodata_to_binary(acc), %{p | body: {:cl, <<>>, rem}}}
@@ -300,9 +329,16 @@ defmodule MuroPlug.Adapter do
     end
   end
 
-  defp read_chunked(p, {:done, data, rest}, acc, _got, _len, _timeout) do
+  defp read_chunked(p, {:done, data, rest}, acc, _got, len, _timeout) do
     Telemetry.add_req(IO.iodata_length(data))
-    {:ok, IO.iodata_to_binary([acc | data]), %{p | body: :done, leftover: rest}}
+    all = IO.iodata_to_binary([acc | data])
+
+    if byte_size(all) > len do
+      <<h::binary-size(^len), t::binary>> = all
+      {:more, h, %{p | body: {:chunked_tail, t, :done}, leftover: rest}}
+    else
+      {:ok, all, %{p | body: :done, leftover: rest}}
+    end
   end
 
   # Bad framing or a total past max on a streamed body: the handler
@@ -318,16 +354,21 @@ defmodule MuroPlug.Adapter do
     acc = [acc | data]
     got = got + n
 
-    if got >= len do
-      {:more, IO.iodata_to_binary(acc), %{p | body: {:chunked, dec, <<>>}}}
+    if got > len do
+      <<h::binary-size(^len), t::binary>> = IO.iodata_to_binary(acc)
+      {:more, h, %{p | body: {:chunked_tail, t, {:chunked, dec, <<>>}}}}
     else
-      case Socket.recv(p.socket, 0, timeout) do
-        {:ok, bytes} ->
-          read_chunked(p, Chunked.feed(dec, bytes), acc, got, len, timeout)
+      if got >= len do
+        {:more, IO.iodata_to_binary(acc), %{p | body: {:chunked, dec, <<>>}}}
+      else
+        case Socket.recv(p.socket, 0, timeout) do
+          {:ok, bytes} ->
+            read_chunked(p, Chunked.feed(dec, bytes), acc, got, len, timeout)
 
-        {:error, reason} ->
-          body_error({:abort, reason})
-          {:error, reason}
+          {:error, reason} ->
+            body_error({:abort, reason})
+            {:error, reason}
+        end
       end
     end
   end
@@ -360,6 +401,7 @@ defmodule MuroPlug.Adapter do
   # True while request body bytes are still on the wire.
   def body_open?(%__MODULE__{body: {:cl, _, rem}}), do: rem > 0
   def body_open?(%__MODULE__{body: {:chunked, _, _}}), do: true
+  def body_open?(%__MODULE__{body: {:chunked_tail, _, _}}), do: true
   def body_open?(%__MODULE__{}), do: false
 
   @doc false

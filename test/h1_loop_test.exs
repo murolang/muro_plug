@@ -22,6 +22,14 @@ defmodule MuroPlug.H1LoopTest do
       send_resp(conn, 200, "slow-ok")
     end
 
+    defp route("POST", ["reads"], conn, _opts) do
+      {chunks, conn} = read_chunks(conn, [])
+      body = IO.iodata_to_binary(chunks)
+      hash = :crypto.hash(:sha256, body) |> Base.encode16(case: :lower)
+      sizes = Enum.map_join(chunks, ",", &byte_size/1)
+      send_resp(conn, 200, "#{sizes}|#{byte_size(body)}:#{hash}")
+    end
+
     defp route("POST", ["size"], conn, _opts) do
       {:ok, body, conn} = read_all(conn, [])
       hash = :crypto.hash(:sha256, body) |> Base.encode16(case: :lower)
@@ -65,6 +73,13 @@ defmodule MuroPlug.H1LoopTest do
 
     defp route("GET", ["ws"], conn, opts) do
       WebSockAdapter.upgrade(conn, MuroPlug.H1LoopTest.EchoWS, opts[:test], [])
+    end
+
+    defp read_chunks(conn, acc) do
+      case read_body(conn, length: 1_000) do
+        {:ok, data, conn} -> {Enum.reverse([data | acc]), conn}
+        {:more, data, conn} -> read_chunks(conn, [data | acc])
+      end
     end
 
     defp read_all(conn, acc) do
@@ -349,6 +364,90 @@ defmodule MuroPlug.H1LoopTest do
       assert Enum.count(r_close.headers, &(elem(&1, 0) == "connection")) == 1
       assert header(r_close, "connection") == "close"
       assert closed?(s)
+      close(s)
+    end
+  end
+
+  describe "read_body/2 :length cap after the active-mode drain" do
+    defmodule ReadsApp do
+      def init(opts), do: opts
+      def call(conn, opts), do: App.call(conn, opts)
+    end
+
+    defp attach_stop(port_plug) do
+      test_pid = self()
+      id = "h1-reads-#{inspect(make_ref())}"
+
+      :ok =
+        :telemetry.attach(
+          id,
+          [:muro_plug, :request, :stop],
+          fn _event, meas, meta, _ ->
+            if match?({^port_plug, _}, meta[:plug]), do: send(test_pid, {:stop_meas, meas})
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+    end
+
+    defp check_reads(r, body) do
+      [sizes, total] = String.split(r.body, "|", parts: 2)
+      sizes = sizes |> String.split(",", trim: true) |> Enum.map(&String.to_integer/1)
+      hash = :crypto.hash(:sha256, body) |> Base.encode16(case: :lower)
+      assert total == "#{byte_size(body)}:#{hash}"
+      assert Enum.all?(sizes, &(&1 <= 1_000)), "a read exceeded length: 1000: #{inspect(sizes)}"
+      assert length(sizes) >= 10
+    end
+
+    test "content-length body drained in one window is read in :length pieces" do
+      attach_stop(ReadsApp)
+      port = serve(ReadsApp, http2: false)
+      s = connect(port)
+      body = :crypto.strong_rand_bytes(24_000)
+      head = "POST /reads HTTP/1.1\r\nHost: h\r\nContent-Length: #{byte_size(body)}\r\n\r\n"
+      # Only part of the body is sent first, so the drain leaves the
+      # content-length body streamed (`rem > 0`) with more than
+      # `length: 1_000` bytes already queued.
+      <<part::binary-size(20_000), tail::binary>> = body
+      :ok = send_bytes(s, head <> part)
+      Process.sleep(150)
+      :ok = send_bytes(s, tail <> "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n")
+
+      {:ok, r1, rest} = read(s)
+      assert r1.status == 200
+      check_reads(r1, body)
+      assert_receive {:stop_meas, %{req_body_bytes: req}}, 2_000
+      assert req == byte_size(body)
+
+      {:ok, r2, _rest} = read(s, rest)
+      assert {r2.status, r2.body} == {200, "pong"}
+      close(s)
+    end
+
+    test "chunked body drained in one window is read in :length pieces" do
+      attach_stop(ReadsApp)
+      port = serve(ReadsApp, http2: false)
+      s = connect(port)
+      body = :crypto.strong_rand_bytes(24_000)
+      <<c1::binary-size(9_000), c2::binary-size(9_000), c3::binary>> = body
+
+      chunked =
+        Enum.map_join([c1, c2, c3], "", fn c ->
+          Integer.to_string(byte_size(c), 16) <> "\r\n" <> c <> "\r\n"
+        end) <> "0\r\n\r\n"
+
+      head = "POST /reads HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+      :ok = send_bytes(s, head <> chunked <> "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n")
+
+      {:ok, r1, rest} = read(s)
+      assert r1.status == 200
+      check_reads(r1, body)
+      assert_receive {:stop_meas, %{req_body_bytes: req}}, 2_000
+      assert req == byte_size(body)
+
+      {:ok, r2, _rest} = read(s, rest)
+      assert {r2.status, r2.body} == {200, "pong"}
       close(s)
     end
   end
