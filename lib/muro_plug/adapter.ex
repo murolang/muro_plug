@@ -401,6 +401,10 @@ defmodule MuroPlug.Adapter do
   # True while request body bytes are still on the wire.
   def body_open?(%__MODULE__{body: {:cl, _, rem}}), do: rem > 0
   def body_open?(%__MODULE__{body: {:chunked, _, _}}), do: true
+  # A decoded tail held back by the `:length` cap. When the decoder has
+  # finished (`:done`) the whole body is in memory and `leftover` holds
+  # the bytes after it, so an unread tail does not keep the body open.
+  def body_open?(%__MODULE__{body: {:chunked_tail, _, :done}}), do: false
   def body_open?(%__MODULE__{body: {:chunked_tail, _, _}}), do: true
   def body_open?(%__MODULE__{}), do: false
 
@@ -410,6 +414,7 @@ defmodule MuroPlug.Adapter do
   # never read. An empty `{:buffered, ""}` or an already-read body is
   # fine.
   def unread_body?(%__MODULE__{body: {:buffered, body}}), do: byte_size(body) > 0
+  def unread_body?(%__MODULE__{body: {:chunked_tail, tail, _}}), do: byte_size(tail) > 0
   def unread_body?(p), do: body_open?(p)
 
   # Ask the book how to frame this response.

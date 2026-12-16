@@ -22,6 +22,20 @@ defmodule MuroPlug.H1LoopTest do
       send_resp(conn, 200, "slow-ok")
     end
 
+    defp route("POST", ["once"], conn, _opts) do
+      # Let the rest of the body and the pipelined follow-up arrive so
+      # the switch to passive mode drains them in one window.
+      Process.sleep(100)
+      {tag, data, conn} = read_body(conn, length: 1_000)
+      send_resp(conn, 200, "#{tag}:#{byte_size(data)}")
+    end
+
+    defp route("POST", ["ws_once"], conn, opts) do
+      Process.sleep(100)
+      {:more, _data, conn} = read_body(conn, length: 1_000)
+      WebSockAdapter.upgrade(conn, MuroPlug.H1LoopTest.EchoWS, opts[:test], [])
+    end
+
     defp route("POST", ["reads"], conn, _opts) do
       {chunks, conn} = read_chunks(conn, [])
       body = IO.iodata_to_binary(chunks)
@@ -402,7 +416,7 @@ defmodule MuroPlug.H1LoopTest do
 
     test "content-length body drained in one window is read in :length pieces" do
       attach_stop(ReadsApp)
-      port = serve(ReadsApp, http2: false)
+      port = serve(MuroPlug.H1LoopTest.ReadsApp, http2: false)
       s = connect(port)
       body = :crypto.strong_rand_bytes(24_000)
       head = "POST /reads HTTP/1.1\r\nHost: h\r\nContent-Length: #{byte_size(body)}\r\n\r\n"
@@ -427,7 +441,7 @@ defmodule MuroPlug.H1LoopTest do
 
     test "chunked body drained in one window is read in :length pieces" do
       attach_stop(ReadsApp)
-      port = serve(ReadsApp, http2: false)
+      port = serve(MuroPlug.H1LoopTest.ReadsApp, http2: false)
       s = connect(port)
       body = :crypto.strong_rand_bytes(24_000)
       <<c1::binary-size(9_000), c2::binary-size(9_000), c3::binary>> = body
@@ -448,6 +462,82 @@ defmodule MuroPlug.H1LoopTest do
 
       {:ok, r2, _rest} = read(s, rest)
       assert {r2.status, r2.body} == {200, "pong"}
+      close(s)
+    end
+  end
+
+  describe "early stop after a :length-capped read" do
+    defp chunked_encode(body) do
+      Integer.to_string(byte_size(body), 16) <> "\r\n" <> body <> "\r\n0\r\n\r\n"
+    end
+
+    test "finished chunked body with a pipelined follow-up stays keep-alive" do
+      port = serve(MuroPlug.H1LoopTest.ReadsApp, http2: false)
+      s = connect(port)
+      body = :crypto.strong_rand_bytes(24_000)
+      head = "POST /once HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+      :ok =
+        send_bytes(s, head <> chunked_encode(body) <> "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n")
+
+      {:ok, r1, rest} = read(s)
+      assert {r1.status, r1.body} == {200, "more:1000"}
+      refute header(r1, "connection") == "close"
+
+      {:ok, r2, _rest} = read(s, rest)
+      assert {r2.status, r2.body} == {200, "pong"}
+      close(s)
+    end
+
+    test "finished content-length body with a pipelined follow-up stays keep-alive" do
+      port = serve(MuroPlug.H1LoopTest.ReadsApp, http2: false)
+      s = connect(port)
+      body = :crypto.strong_rand_bytes(24_000)
+      head = "POST /once HTTP/1.1\r\nHost: h\r\nContent-Length: #{byte_size(body)}\r\n\r\n"
+      # Headers first, then the whole body with the follow-up in one
+      # write, so the body is complete before the Plug reads it.
+      :ok = send_bytes(s, head)
+      Process.sleep(50)
+      :ok = send_bytes(s, body <> "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n")
+
+      {:ok, r1, rest} = read(s)
+      assert {r1.status, r1.body} == {200, "more:1000"}
+      refute header(r1, "connection") == "close"
+
+      {:ok, r2, _rest} = read(s, rest)
+      assert {r2.status, r2.body} == {200, "pong"}
+      close(s)
+    end
+
+    test "unfinished chunked body with an early stop closes the connection" do
+      port = serve(MuroPlug.H1LoopTest.ReadsApp, http2: false)
+      s = connect(port)
+      part = :binary.copy("C", 20_000)
+
+      head = "POST /once HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+      :ok = send_bytes(s, head <> "4e20\r\n" <> part <> "\r\n")
+
+      {:ok, r1, _rest} = read(s)
+      assert {r1.status, r1.body} == {200, "more:1000"}
+      assert header(r1, "connection") == "close"
+      assert closed?(s)
+    end
+
+    test "a WebSocket upgrade with an unread finished chunked tail gets 400" do
+      port = serve({MuroPlug.H1LoopTest.ReadsApp, test: self()}, http2: false)
+      s = connect(port)
+      body = :binary.copy("W", 24_000)
+
+      head =
+        "POST /ws_once HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n" <>
+          "Upgrade: websocket\r\nConnection: Upgrade\r\n" <>
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+      :ok = send_bytes(s, head <> chunked_encode(body))
+      {:ok, r1, _rest} = read(s)
+      assert r1.status == 400
+      assert closed?(s)
+      refute_receive {:ws_min_heap, _}, 200
       close(s)
     end
   end
