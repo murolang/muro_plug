@@ -643,6 +643,10 @@ defmodule MuroPlug.TelemetryTest do
       {payload, c} = await_h2_data(c)
       written = byte_size(payload)
       assert written == 8
+      # Round-trip a PING so the session has applied the worker's exit
+      # before the state is rewritten.
+      :ok = H2Raw.ping(c, "12345678")
+      assert {{:ping, 1, 0, "12345678"}, c} = H2Raw.await(c, &match?({:ping, 1, 0, _}, &1))
 
       :sys.replace_state(session, fn {socket, %{conn: conn} = s} ->
         stream = Map.fetch!(conn.streams, 1)
