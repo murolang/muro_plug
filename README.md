@@ -384,8 +384,8 @@ upgrade_adapter(:websocket) ──▶ MuroPlug.Ws.Upgrade (ws/upgrade.muro)
   16384 needs a book change and a re-emit. A `:body_limit` other
   than 16384, and a lower `:header_limit`, are applied by the host
   around the emitted step.
-  Hex muro `0.28.7` is locked (`{:muro, "~> 0.28.7"}` in `mix.exs`,
-  `muro: "0.28.7"` in `muro.exs`, and `mix.lock` names that release).
+  Hex muro `0.28.9` is locked (`{:muro, "~> 0.28.9"}` in `mix.exs`,
+  `muro: "0.28.9"` in `muro.exs`, and `mix.lock` names that release).
   That compiler drops in-range U64 masks, lifts byte folds to private
   functions, writes `@compile {:inline, ...}` on the helpers, emits
   the header scans as `:binary.match` and a class scan as one search,
