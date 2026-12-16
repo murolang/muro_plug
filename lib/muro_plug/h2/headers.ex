@@ -2,7 +2,7 @@ defmodule MuroPlug.H2.Headers do
   @moduledoc false
   # The host side of HPACK (RFC 7541) for one HTTP/2 connection.
   #
-  # `priv/muro/http2/hpack.muro` (emitted to `MuroPlug.H2.Hpack`) decides
+  # `http2/hpack.muro` in `muro_http` (emitted to `MuroPlug.H2.Hpack`) decides
   # every fact about a header block: how a prefixed integer, a string and
   # a field representation decode, what a Huffman code means, what the
   # static table holds, how many octets a dynamic-table entry costs and
@@ -10,7 +10,7 @@ defmodule MuroPlug.H2.Headers do
   # `Table` is that storage, a map of ring slots, indexed by the book's
   # `ringSlot` and sized by its `ringSlots`.
   #
-  # `priv/muro/http2/h2sem.muro` (`MuroPlug.H2.Sem`) judges each decoded
+  # `http2/h2sem.muro` in `muro_http` (`MuroPlug.H2.Sem`) judges each decoded
   # field and the whole block (RFC 9113 section 8).
   #
   # The response encoder is stateless: every field is an indexed field of

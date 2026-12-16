@@ -2,8 +2,8 @@ defmodule MuroPlug.LimitsTest do
   @moduledoc """
   HTTP/1.1 `headerLimit` and `bodyLimit`.
 
-  0.2.3 baked both thresholds at 16384. The vendored
-  `priv/muro/http/limits.muro` still does: the emitted step compares
+  0.2.3 baked both thresholds at 16384. `http/limits.muro` in
+  `muro_http` still does: the emitted step compares
   the header block and the buffered body with those constants. A
   listener's `:header_limit` cannot go above 16384, because `stepFact`
   has already refused the block. A `:body_limit` other than 16384 is

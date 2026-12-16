@@ -3,16 +3,17 @@ defmodule MuroPlug do
   A Plug and Phoenix adapter that serves HTTP/1.1 and HTTP/2 from the
   muro-http books.
 
-  `priv/muro/http/step.muro` (and the `request.muro` it imports) are
-  pinned copies of the muro-http books. `mix muro.gen` emits them with
-  muro's default Elixir backend into `MuroPlug.Step`. The Thousand
+  The protocol books come from the `muro_http` compile-time dependency
+  (`priv/muro/{http,http2,ws}` in `muro_http`). `mix muro.gen` emits
+  `http/step.muro` (and the `request.muro` and `limits.muro` it imports)
+  with muro's default Elixir backend into `MuroPlug.Step`. The Thousand
   Island handler (`MuroPlug.Handler`) feeds every socket event to that
   emitted step as a fact and does what the step's `Out` says. The
   `Plug.Conn.Adapter` (`MuroPlug.Adapter`) asks the same book how to
   frame each response. Octets stay binaries on the BEAM.
 
-  HTTP/2 is the checked `h2`, `hpack`, and `h2sem` books
-  (`priv/muro/http2/`, emitted into `MuroPlug.H2.Frame`,
+  HTTP/2 is the checked `h2`, `hpack`, and `h2sem` books from
+  `muro_http` (`http2/`, emitted into `MuroPlug.H2.Frame`,
   `MuroPlug.H2.Hpack`, and `MuroPlug.H2.Sem`). MuroPlug.H2.Connection
   is a pure value that applies the books' transitions to bytes (frames,
   the stream state table, HPACK, flow-control windows, field and
@@ -21,6 +22,11 @@ defmodule MuroPlug do
   process (MuroPlug.H2.Worker, `MuroPlug.H2.Adapter`). Streams are
   multiplexed; a request body is read as DATA arrives, and a response
   waits for the peer's flow-control windows.
+
+  WebSocket handshake, framing, fragmentation, close payload, and
+  strict UTF-8 checks come from `muro_http`'s `ws/upgrade.muro`,
+  `ws/frame.muro`, and `ws/utf8.muro` (emitted into
+  `MuroPlug.Ws.Upgrade`, `MuroPlug.Ws.Frame`, and `MuroPlug.Ws.Utf8`).
 
   `MuroPlug.Telemetry` emits a span for each HTTP request and each
   upgraded WebSocket. On server shutdown an HTTP/1.1 connection
@@ -61,11 +67,11 @@ defmodule MuroPlug do
       window: 414 when the window holds a SP and no LF, 501 when every
       byte is a tchar, 400 otherwise, and 431 when the request line
       fit. Defaults to `16_384`, the 0.2.3 threshold and the value in
-      `priv/muro/http/limits.muro`. The vendored step compares the
+      `muro_http`'s `http/limits.muro`. The emitted step compares the
       block with that constant inside `stepFact`, so the option cannot
       be raised above `16_384`. A larger block needs `headerLimit` as
-      a runtime argument of the step. Replacing `limits.muro` and
-      re-emitting fixes one limit for every listener. This is not
+      a runtime argument of the step (or a re-emitted book with a
+      different `limits.muro`). This is not
       `:http2_options` `:max_header_block` (one HTTP/2 header block,
       default 65_536).
     * `:body_limit` - the HTTP/1.1 buffered body limit, the book's
@@ -161,7 +167,7 @@ defmodule MuroPlug do
     :alpn_preferred_protocols
   ]
 
-  # priv/muro/http/limits.muro. The emitted step folds these in, so a
+  # http/limits.muro in muro_http. The emitted step folds these in, so a
   # header block past 16384 is already refused before the host can
   # accept it. A body past 16384 is already a stream decision.
   @book_header_limit 16_384
@@ -305,10 +311,9 @@ defmodule MuroPlug do
 
   defp limit_message(:header_limit, value, range) do
     "MuroPlug: :header_limit must be in #{inspect(range)}, got #{inspect(value)}. " <>
-      "The vendored step compares the block with headerLimit inside stepFact " <>
-      "(16384 in priv/muro/http/limits.muro). A larger block needs headerLimit " <>
-      "as a runtime argument of that step. Replacing limits.muro and re-emitting " <>
-      "fixes one limit for every listener."
+      "The emitted step compares the block with headerLimit inside stepFact " <>
+      "(16384 in muro_http's http/limits.muro). A larger block needs headerLimit " <>
+      "as a runtime argument of that step."
   end
 
   defp limit_message(name, value, range) do

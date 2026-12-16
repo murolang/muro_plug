@@ -17,6 +17,8 @@ defmodule MuroPlug.WebSocket.Connection do
 
   alias MuroPlug.Telemetry
   alias MuroPlug.WebSocket.{Frame, PerMessageDeflate}
+  alias MuroPlug.Ws.Frame, as: WsFrame
+  alias MuroPlug.Ws.Utf8, as: WsUtf8
   alias ThousandIsland.Socket
 
   defstruct [
@@ -32,10 +34,10 @@ defmodule MuroPlug.WebSocket.Connection do
     terminate?: false,
     buf: <<>>,
     frag: nil,
-    # Bytes of a text code point split across fragments or across TCP
-    # chops of one frame. At most three. A prefix that cannot continue
-    # a valid UTF-8 sequence closes with 1007 before the rest arrives.
-    utf_rest: <<>>,
+    # Automaton state of `MuroPlug.Ws.Utf8` across fragments and TCP chops
+    # of one frame. A prefix that cannot continue a valid UTF-8 sequence
+    # reaches `:uReject` and closes with 1007 before the rest arrives.
+    utf8_state: :uAccept,
     # A data frame whose header is in hand and whose payload is not:
     # `{fin, opcode, rsv1, len, key, got, plain}`. `got` octets are
     # already unmasked into the `plain` iolist. Each new chop is
@@ -216,7 +218,7 @@ defmodule MuroPlug.WebSocket.Connection do
     do: more_payload(socket, conn)
 
   defp frames(socket, conn) do
-    case Frame.parse(conn.buf, conn.max_frame) do
+    case Frame.parse(conn.buf, conn.max_frame, allow_rsv1: conn.compress != nil) do
       :more ->
         open_partial(socket, conn)
 
@@ -233,13 +235,14 @@ defmodule MuroPlug.WebSocket.Connection do
 
   # The header is complete and the payload is short. Uncompressed text
   # (and a continuation of uncompressed text) is unmasked and checked
-  # now. Everything else stays buffered until `Frame.parse/2` can
+  # now. Everything else stays buffered until `Frame.parse/3` can
   # return the whole frame: binary, `validate_utf8: false`, and
   # compressed text, which is checked after inflate.
   defp open_partial(socket, conn) do
-    case Frame.partial(conn.buf, conn.max_frame) do
+    case Frame.partial(conn.buf, conn.max_frame, allow_rsv1: conn.compress != nil) do
       {:ok, {fin, op, rsv1, len, key, have}} ->
         if utf_partial?(op, rsv1, conn) and have != <<>> do
+          conn = if op == :text, do: %{conn | utf8_state: :uAccept}, else: conn
           take_payload(socket, %{conn | buf: <<>>}, {fin, op, rsv1, len, key, 0, []}, have)
         else
           {:continue, conn}
@@ -299,16 +302,23 @@ defmodule MuroPlug.WebSocket.Connection do
     end
   end
 
-  defp utf_partial?(:text, false, %{utf8: true, phase: :open, frag: nil}), do: true
+  defp utf_partial?(op, false, %{utf8: true, phase: :open} = conn) do
+    frag = frag_state(conn.frag)
+    wop = Frame.book_op(op)
 
-  defp utf_partial?(
-         :continuation,
-         false,
-         %{utf8: true, phase: :open, frag: {:text, _, _, _, false}}
-       ),
-       do: true
+    WsFrame.fragFault(frag, wop, false) == :ffNone and
+      WsFrame.fragTextual(frag, wop) and
+      not compressed_frag?(conn.frag)
+  end
 
   defp utf_partial?(_op, _rsv1, _conn), do: false
+
+  defp compressed_frag?({_, _, _, _, true}), do: true
+  defp compressed_frag?(_), do: false
+
+  defp frag_state(nil), do: :fragIdle
+  defp frag_state({:text, _, _, _, _}), do: :fragText
+  defp frag_state({:binary, _, _, _, _}), do: :fragBinary
 
   # Count the finished frame, then dispatch. Partial assembly calls
   # this once, with the unmasked payload, when the frame is complete.
@@ -322,69 +332,105 @@ defmodule MuroPlug.WebSocket.Connection do
 
   defp do_frame(_frame, _socket, %__MODULE__{phase: :closing} = conn), do: {:continue, conn}
 
-  # RSV1 is only legal on the first frame of a data message, and only
-  # when permessage-deflate was negotiated (RFC 7692 §7.2.3).
-  defp do_frame({_fin, op, _data, true}, socket, conn)
-       when op in [:continuation, :close, :ping, :pong] or is_nil(conn.compress),
-       do: fail(1002, :reserved_bits, socket, conn)
+  defp do_frame({fin, op, data, rsv1}, socket, conn) do
+    wop = Frame.book_op(op)
+    frag = frag_state(conn.frag)
 
-  defp do_frame({_fin, op, _, _}, socket, %__MODULE__{frag: {_, _, _, _, _}} = conn)
-       when op in [:text, :binary],
-       do: fail(1002, :data_frame_mid_message, socket, conn)
+    cond do
+      # RSV1 is only legal on the first frame of a data message, and only
+      # when permessage-deflate was negotiated (RFC 7692 §7.2.3).
+      rsv1 and (is_nil(conn.compress) or not WsFrame.isStart(wop)) ->
+        fail(1002, :reserved_bits, socket, conn)
 
-  defp do_frame({true, op, data, rsv1}, socket, conn) when op in [:text, :binary],
-    do: message(op, data, rsv1, socket, conn)
+      WsFrame.isControl(wop) ->
+        do_control(op, data, socket, conn)
 
-  defp do_frame({false, op, data, rsv1}, socket, conn) when op in [:text, :binary],
-    do: fragment(op, data, rsv1, socket, conn)
+      true ->
+        case WsFrame.fragFault(frag, wop, fin) do
+          :ffNone ->
+            do_data(fin, op, wop, frag, data, rsv1, socket, conn)
 
-  defp do_frame({_fin, :continuation, _, _}, socket, %__MODULE__{frag: nil} = conn),
-    do: fail(1002, :unexpected_continuation, socket, conn)
+          :ffUnstarted ->
+            fail(1002, :unexpected_continuation, socket, conn)
 
-  defp do_frame(
-         {fin, :continuation, data, _rsv1},
+          :ffInterleaved ->
+            fail(1002, :data_frame_mid_message, socket, conn)
+
+          :ffReserved ->
+            fail(1002, :reserved_opcode, socket, conn)
+        end
+    end
+  end
+
+  defp do_data(fin, op, wop, frag, data, rsv1, socket, conn) do
+    next = WsFrame.fragNext(frag, wop, fin)
+    textual? = WsFrame.fragTextual(frag, wop)
+
+    case {WsFrame.isStart(wop), next == :fragIdle} do
+      {true, true} ->
+        message(op, data, rsv1, socket, conn)
+
+      {true, false} ->
+        fragment(op, textual?, data, rsv1, socket, conn)
+
+      {false, done?} ->
+        continuation(done?, textual?, data, socket, conn)
+    end
+  end
+
+  defp continuation(
+         done?,
+         textual?,
+         data,
          socket,
          %__MODULE__{frag: {op, chunks, n, size, rsv1}} = conn
        ) do
     size = size + byte_size(data)
 
-    cond do
-      too_big?(size, conn.max_message) ->
-        fail(1009, :message_too_big, socket, conn)
+    if too_big?(size, conn.max_message) do
+      fail(1009, :message_too_big, socket, conn)
+    else
+      case accept_text(textual?, data, rsv1, done?, conn) do
+        :error ->
+          fail(1007, :invalid_utf8, socket, conn)
 
-      true ->
-        case accept_text(op, data, rsv1, fin, conn) do
-          :error ->
-            fail(1007, :invalid_utf8, socket, conn)
+        {:ok, conn} ->
+          if done? do
+            assembled = IO.iodata_to_binary(Enum.reverse([data | chunks]))
+            fed = if rsv1, do: 0, else: byte_size(assembled)
 
-          {:ok, conn} ->
-            if fin do
-              message(op, IO.iodata_to_binary(Enum.reverse([data | chunks])), rsv1, socket, %{
-                conn
-                | frag: nil,
-                  utf_rest: <<>>
-              })
-            else
-              {:continue, %{conn | frag: chunk(op, [data | chunks], n + 1, size, rsv1)}}
-            end
-        end
+            message(op, assembled, rsv1, socket, %{
+              conn
+              | frag: nil,
+                utf8_state: :uAccept,
+                utf_fed: fed
+            })
+          else
+            {:continue, %{conn | frag: chunk(op, [data | chunks], n + 1, size, rsv1)}}
+          end
+      end
     end
   end
 
-  defp do_frame({_fin, :ping, data, _}, socket, conn) do
+  defp do_control(:ping, data, socket, conn) do
     case Socket.send(socket, Frame.encode(:pong, data)) do
       :ok -> control(:ping, data, socket, tally(conn, :send, :pong, data))
       {:error, reason} -> {:close, terminate(conn, {:error, reason})}
     end
   end
 
-  defp do_frame({_fin, :pong, data, _}, socket, conn), do: control(:pong, data, socket, conn)
+  defp do_control(:pong, data, socket, conn), do: control(:pong, data, socket, conn)
 
   # The client's close: echo its code (§5.5.1), then drop the socket.
-  defp do_frame({_fin, :close, payload, _}, socket, conn) do
+  defp do_control(:close, payload, socket, conn) do
     case Frame.close_payload(payload, conn.utf8) do
       {:ok, code, _reason} ->
-        conn = send_close(socket, conn, if(code, do: code, else: :empty))
+        reply =
+          if code,
+            do: WsFrame.closeReply(:closeOk, code),
+            else: WsFrame.closeReply(:closeEmpty, 0)
+
+        conn = send_close(socket, conn, if(reply == 0, do: :empty, else: reply))
         {:close, terminate(conn, :remote)}
 
       {:error, code, reason} ->
@@ -393,14 +439,14 @@ defmodule MuroPlug.WebSocket.Connection do
   end
 
   # Uncompressed text is checked as each fragment arrives and as the
-  # payload bytes of a frame arrive. A trailing code point that can
-  # still be valid UTF-8 stays in `utf_rest` (at most three bytes). A
-  # prefix that cannot be valid UTF-8 fails here, so the peer does not
-  # wait for the rest of the frame. Bytes already fed (`utf_fed`) are
-  # not fed again. Compressed text is inflated with the finished
-  # message, then checked in `check_utf8`.
-  defp accept_text(op, data, rsv1, fin?, %{utf_fed: fed} = conn) do
-    if op == :text and rsv1 == false and conn.utf8 do
+  # payload bytes of a frame arrive via `MuroPlug.Ws.Utf8`. A trailing
+  # incomplete code point is held in `utf8_state`. A prefix that cannot
+  # be valid UTF-8 reaches `:uReject` here, so the peer does not wait
+  # for the rest of the frame. Bytes already fed (`utf_fed`) are not
+  # fed again. Compressed text is inflated with the finished message,
+  # then checked in `check_utf8`.
+  defp accept_text(textual?, data, rsv1, fin?, %{utf_fed: fed} = conn) do
+    if textual? and rsv1 == false and conn.utf8 do
       fresh =
         cond do
           fed <= 0 -> data
@@ -414,65 +460,29 @@ defmodule MuroPlug.WebSocket.Connection do
     end
   end
 
-  defp feed_utf8(%{utf_rest: rest} = conn, data, fin?) do
-    input = if rest == <<>>, do: data, else: <<rest::binary, data::binary>>
+  defp feed_utf8(%{utf8_state: st} = conn, data, fin?) do
+    next = Frame.utf8_feed(st, data)
 
-    case :unicode.characters_to_binary(input, :utf8, :utf8) do
-      bin when is_binary(bin) ->
-        {:ok, %{conn | utf_rest: <<>>}}
-
-      {:incomplete, _good, tail} ->
-        cond do
-          fin? -> :error
-          valid_utf8_prefix?(tail) -> {:ok, %{conn | utf_rest: tail}}
-          true -> :error
-        end
-
-      {:error, _good, _rest} ->
-        :error
+    case WsUtf8.textOf(next) do
+      :textOk -> {:ok, %{conn | utf8_state: next}}
+      :textMore when not fin? -> {:ok, %{conn | utf8_state: next}}
+      _ -> :error
     end
   end
 
-  # `:unicode` reports `F4 90`, `E0 80`, `ED A0`, and `C0` as
-  # incomplete. RFC 3629 says none of those can be completed, so the
-  # close is 1007 on that prefix.
-  defp valid_utf8_prefix?(<<b>>) when b in 0xC2..0xDF, do: true
-  defp valid_utf8_prefix?(<<0xE0>>), do: true
-  defp valid_utf8_prefix?(<<b>>) when b in 0xE1..0xEC, do: true
-  defp valid_utf8_prefix?(<<0xED>>), do: true
-  defp valid_utf8_prefix?(<<b>>) when b in 0xEE..0xEF, do: true
-  defp valid_utf8_prefix?(<<0xF0>>), do: true
-  defp valid_utf8_prefix?(<<b>>) when b in 0xF1..0xF3, do: true
-  defp valid_utf8_prefix?(<<0xF4>>), do: true
-  defp valid_utf8_prefix?(<<0xE0, b>>) when b in 0xA0..0xBF, do: true
-  defp valid_utf8_prefix?(<<b, c>>) when b in 0xE1..0xEC and c in 0x80..0xBF, do: true
-  defp valid_utf8_prefix?(<<0xED, b>>) when b in 0x80..0x9F, do: true
-  defp valid_utf8_prefix?(<<b, c>>) when b in 0xEE..0xEF and c in 0x80..0xBF, do: true
-  defp valid_utf8_prefix?(<<0xF0, b>>) when b in 0x90..0xBF, do: true
-  defp valid_utf8_prefix?(<<b, c>>) when b in 0xF1..0xF3 and c in 0x80..0xBF, do: true
-  defp valid_utf8_prefix?(<<0xF4, b>>) when b in 0x80..0x8F, do: true
-  defp valid_utf8_prefix?(<<0xF0, b, c>>) when b in 0x90..0xBF and c in 0x80..0xBF, do: true
+  defp fragment(op, textual?, data, rsv1, socket, conn) do
+    if too_big?(byte_size(data), conn.max_message) do
+      fail(1009, :message_too_big, socket, conn)
+    else
+      conn = if conn.utf_fed == 0, do: %{conn | utf8_state: :uAccept}, else: conn
 
-  defp valid_utf8_prefix?(<<b, c, d>>)
-       when b in 0xF1..0xF3 and c in 0x80..0xBF and d in 0x80..0xBF,
-       do: true
+      case accept_text(textual?, data, rsv1, false, conn) do
+        {:ok, conn} ->
+          {:continue, %{conn | frag: {op, [data], 1, byte_size(data), rsv1}}}
 
-  defp valid_utf8_prefix?(<<0xF4, b, c>>) when b in 0x80..0x8F and c in 0x80..0xBF, do: true
-  defp valid_utf8_prefix?(_), do: false
-
-  defp fragment(op, data, rsv1, socket, conn) do
-    cond do
-      too_big?(byte_size(data), conn.max_message) ->
-        fail(1009, :message_too_big, socket, conn)
-
-      true ->
-        case accept_text(op, data, rsv1, false, conn) do
-          {:ok, conn} ->
-            {:continue, %{conn | frag: {op, [data], 1, byte_size(data), rsv1}}}
-
-          :error ->
-            fail(1007, :invalid_utf8, socket, conn)
-        end
+        :error ->
+          fail(1007, :invalid_utf8, socket, conn)
+      end
     end
   end
 
@@ -524,16 +534,17 @@ defmodule MuroPlug.WebSocket.Connection do
   # already failed. Do not scan those bytes again.
   defp check_utf8(:text, data, %{utf8: true, utf_fed: fed} = conn)
        when is_integer(fed) and fed > 0 and fed == byte_size(data) do
-    {:ok, data, %{conn | utf_fed: 0, utf_rest: <<>>}}
+    {:ok, data, %{conn | utf_fed: 0, utf8_state: :uAccept}}
   end
 
   defp check_utf8(:text, data, %{utf8: true} = conn) do
-    if String.valid?(data),
-      do: {:ok, data, %{conn | utf_fed: 0}},
-      else: {:error, 1007, :invalid_utf8, conn}
+    case feed_utf8(%{conn | utf_fed: 0, utf8_state: :uAccept}, data, true) do
+      {:ok, conn} -> {:ok, data, conn}
+      :error -> {:error, 1007, :invalid_utf8, conn}
+    end
   end
 
-  defp check_utf8(_op, data, conn), do: {:ok, data, %{conn | utf_fed: 0}}
+  defp check_utf8(_op, data, conn), do: {:ok, data, %{conn | utf_fed: 0, utf8_state: :uAccept}}
 
   defp control(op, data, socket, %__MODULE__{control?: true} = conn),
     do: callback(conn, :handle_control, [{data, opcode: op}]) |> result(socket, conn)

@@ -1,7 +1,39 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-15
 
+* Depend on `muro_http` (`runtime: false`) instead of keeping vendored
+  book copies in `priv/muro/`. `priv/muro/` is removed (and dropped
+  from the Hex package files list). `muro.exs` computes each book path
+  from Mix's `:muro_http` dependency path relative to the project root,
+  so custom `:deps_path` setups work and generated headers keep
+  relative paths.
+* Bump `muro` to `~> 0.28.9` (`muro: "0.28.9"` in `muro.exs`, as
+  `muro_http` 0.3.5 requires) and
+  regenerate all emitted Elixir modules and ExUnit book tests with
+  `mix muro.gen`. `Mix.Tasks.Compile.MuroInline` now compiles the
+  WebSocket book modules alongside `MuroPlug.Step` and the HTTP/2 book
+  modules.
+* Pick up upstream `muro-http` HTTP/1.x absolute-form request-target
+  support (`http://` and `https://` on HTTP/1.0 and HTTP/1.1):
+  `MuroPlug.Book`, `MuroPlug.HTTP`, and `MuroPlug.Handler` pass the
+  book's normalized path, query, and effective URI authority host
+  (overriding `Host` when present, and setting `conn.host`/`conn.port`
+  even on HTTP/1.0 without `Host`) to `Plug.Conn`.
+* Pick up `clearOpen` in `h2.muro` (`MuroPlug.H2.Frame`) and use
+  `checkPreface/1` + `clearOpen/4` in `MuroPlug.Handler` for the
+  cleartext h2c opening decision while keeping shared HTTP/1.1 + h2c
+  behavior and `GOAWAY PROTOCOL_ERROR` on invalid prefaces.
+* Generate the `muro_http` WebSocket books (`ws/frame.muro`,
+  `ws/upgrade.muro`, `ws/utf8.muro`) into `MuroPlug.Ws.Frame`,
+  `MuroPlug.Ws.Upgrade`, and `MuroPlug.Ws.Utf8` with ExUnit book tests
+  (`test/ws_*_book_test.exs`). Move RFC 6455 opening handshake checks,
+  frame header parsing and validation, fragmentation rules, close
+  payload validation, and strict RFC 3629 streaming UTF-8 validation
+  onto the generated modules. Host code retains socket I/O, buffering,
+  payload unmasking (`:crypto.exor`), outgoing server frame length
+  encoding, `Sec-WebSocket-Accept` SHA-1/base64, RFC 7692
+  `permessage-deflate`, and IANA close codes `1012..1014`.
 * Emit `:telemetry` spans for HTTP requests and WebSocket connections:
   `[:muro_plug, :request, :start]`, `:stop`, and `:exception`, and
   `[:muro_plug, :websocket, :start]`, `:stop`, and `:exception`.

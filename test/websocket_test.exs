@@ -1370,10 +1370,75 @@ defmodule MuroPlug.WebSocketFrameTest do
     assert Frame.close_payload(<<1000::16, "bye">>, true) == {:ok, 1000, "bye"}
     assert Frame.close_payload(<<4999::16>>, true) == {:ok, 4999, <<>>}
     assert Frame.close_payload(<<1012::16>>, true) == {:ok, 1012, <<>>}
+    assert Frame.close_payload(<<1013::16, "retry">>, true) == {:ok, 1013, "retry"}
+    assert {:error, 1007, _} = Frame.close_payload(<<1012::16, 0xFF>>, true)
     assert {:error, 1002, _} = Frame.close_payload(<<1>>, true)
     assert {:error, 1002, _} = Frame.close_payload(<<1016::16>>, true)
     assert {:error, 1007, _} = Frame.close_payload(<<1000::16, 0xFF>>, true)
     assert {:ok, 1000, <<0xFF>>} = Frame.close_payload(<<1000::16, 0xFF>>, false)
+  end
+
+  test "utf8_feed matches Ws.Utf8.utf8Feed across all states and inputs" do
+    states = [:uAccept, :uTail1, :uTail2, :uTail3, :uE0, :uED, :uF0, :uF4, :uReject]
+
+    inputs = [
+      <<>>,
+      "a",
+      "hello world",
+      String.duplicate("ascii", 200),
+      String.duplicate("a", 100) <> "€" <> String.duplicate("b", 100),
+      "é€😀",
+      <<0xE2, 0x82>>,
+      <<0xAC>>,
+      <<0xF4, 0x8F, 0xBF, 0xBF>>,
+      <<0xF4, 0x90, 0x80, 0x80>>,
+      <<0xC0, 0xAF>>,
+      <<0xE0, 0x80, 0xAF>>,
+      <<0xED, 0xA0, 0x80>>,
+      <<"ok", 0xFF, "tail">>
+    ]
+
+    for st <- states, bin <- inputs do
+      assert Frame.utf8_feed(st, bin) == MuroPlug.Ws.Utf8.utf8Feed(st, bin),
+             "differs for #{inspect(st)} on #{inspect(bin)}"
+    end
+  end
+
+  test "parse with allow_rsv1: false refuses RSV1" do
+    f = MuroPlug.WSClient.frame(:text, "x", rsv: 4)
+    assert {:error, 1002, :reserved_bits} = Frame.parse(f, 100, allow_rsv1: false)
+  end
+
+  test "WebSocket.check delegates handshake rules to Ws.Upgrade" do
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+
+    base = [
+      {"host", "example.com"},
+      {"upgrade", "websocket"},
+      {"connection", "Upgrade"},
+      {"sec-websocket-version", "13"},
+      {"sec-websocket-key", key}
+    ]
+
+    assert {:ok, ^key} = MuroPlug.WebSocket.check("GET", true, base)
+
+    # Non-zero padding bits in the 22nd base64 char fail.
+    bad_pad =
+      List.keyreplace(
+        base,
+        "sec-websocket-key",
+        0,
+        {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZR=="}
+      )
+
+    assert {:error, 400, _, []} = MuroPlug.WebSocket.check("GET", true, bad_pad)
+
+    # Duplicate version or key headers fail.
+    assert {:error, 426, _, [{"sec-websocket-version", "13"}]} =
+             MuroPlug.WebSocket.check("GET", true, base ++ [{"sec-websocket-version", "13"}])
+
+    assert {:error, 400, _, []} =
+             MuroPlug.WebSocket.check("GET", true, base ++ [{"sec-websocket-key", key}])
   end
 end
 

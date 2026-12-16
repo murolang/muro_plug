@@ -26,9 +26,10 @@ defmodule MuroPlug.Handler do
   module's `handle_info/2`.
 
   HTTP/2 (MuroPlug.H2.Session) takes the connection when TLS
-  negotiated ALPN `"h2"`, or, over plain TCP, when the first bytes are
-  the HTTP/2 connection preface (h2c with prior knowledge, RFC 9113
-  3.3). The h2c upgrade of RFC 7540 3.2 is not served. Both are off
+  negotiated ALPN `"h2"`, or, over plain TCP, when `MuroPlug.H2.Frame`
+  (`checkPreface/1` and `clearOpen/4`) recognizes the HTTP/2 connection
+  preface (h2c with prior knowledge, RFC 9113 3.3) or an invalid
+  preface. The h2c upgrade of RFC 7540 3.2 is not served. Both are off
   with `http2: false`. After that point the connection never returns to
   this module's HTTP/1.1 path.
 
@@ -71,11 +72,10 @@ defmodule MuroPlug.Handler do
   require Logger
 
   alias MuroPlug.{Adapter, Book, Chunked, HTTP, Shutdown, Step, Telemetry}
+  alias MuroPlug.H2.Frame, as: H2Frame
   alias MuroPlug.H2.Session
   alias MuroPlug.WebSocket.Connection
   alias ThousandIsland.Socket
-
-  @preface "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
   @impl ThousandIsland.Handler
   def handle_connection(socket, opts) do
@@ -160,22 +160,22 @@ defmodule MuroPlug.Handler do
   def handle_data(data, socket, %{h2c: opts} = state) when opts != nil do
     buf = <<state.buf::binary, data::binary>>
     {peer, sock} = state.peer_sock
+    pol = if http1_line?(buf), do: :polShared, else: :polH2Only
 
-    cond do
-      String.starts_with?(buf, @preface) ->
+    case H2Frame.clearOpen(H2Frame.checkPreface(buf), 0, 0, pol) do
+      :openHttp2 ->
         start_h2(socket, opts, peer, sock, buf)
 
-      byte_size(buf) < byte_size(@preface) and String.starts_with?(@preface, buf) ->
-        # Could still become the preface.
+      :openWait ->
         {:continue, %{state | buf: buf}}
 
-      not http1_line?(buf) ->
+      :openH2Err ->
         # A first line that cannot be an HTTP/1 request line, on a port
         # where HTTP/2 is also spoken, is an invalid connection preface:
         # the connection answers GOAWAY with PROTOCOL_ERROR (RFC 9113 3.4).
         start_h2(socket, opts, peer, sock, buf)
 
-      true ->
+      :openHttp1 ->
         handle_data(<<>>, socket, %{state | h2c: nil, buf: buf})
     end
   end
@@ -287,7 +287,7 @@ defmodule MuroPlug.Handler do
   ## The book's verdicts
 
   # The emitted step folds headerLimit and bodyLimit in as 16384
-  # (priv/muro/http/limits.muro). When the listener asks for those
+  # (http/limits.muro in muro_http). When the listener asks for those
   # defaults, this is the book's Out unchanged. A tighter header limit
   # closes with the book's capCode on that shorter window. A different
   # body limit moves only the buffer-or-stream threshold: the host
@@ -492,7 +492,7 @@ defmodule MuroPlug.Handler do
         {:close, state}
 
       {body, tail} ->
-        headers = HTTP.headers(binary_part(buf, 0, hend))
+        headers = HTTP.headers(binary_part(buf, 0, hend), views.abs_host)
 
         payload = %Adapter{
           socket: socket,
@@ -764,43 +764,40 @@ defmodule MuroPlug.Handler do
   end
 
   defp build_conn(payload, views, headers, state) do
-    {host, port} = host_port(headers, state)
-    {path, query} = path_query(views)
-
-    uri = %URI{scheme: state.scheme, host: host, port: port, path: path, query: query}
+    {host, port} = host_port(headers, views.abs_host, state)
+    uri = %URI{scheme: state.scheme, host: host, port: port, path: views.path, query: views.query}
 
     {Adapter, payload}
     |> Plug.Conn.Adapter.conn(views.method, uri, state.peer.address, headers)
     |> Map.put(:owner, self())
   end
 
-  defp path_query(%{target: "http://" <> _ = t}), do: absolute(t)
-  defp path_query(%{target: "https://" <> _ = t}), do: absolute(t)
-  defp path_query(%{path: path, query: query}), do: {path, query}
-
-  defp absolute(t) do
-    uri = URI.parse(t)
-    {uri.path || "/", uri.query || ""}
-  end
-
-  defp host_port(headers, state) do
+  defp host_port(headers, abs_host, state) do
     default = state.sock.port
 
-    case List.keyfind(headers, "host", 0) do
-      {_, "[" <> _ = v} ->
-        case :binary.split(v, "]:") do
-          [h, p] -> {h <> "]", port(p, default)}
-          [h] -> {h, default}
-        end
-
-      {_, v} ->
-        case :binary.split(v, ":") do
-          [h, p] -> {h, port(p, default)}
-          [h] -> {h, default}
-        end
+    case abs_host do
+      v when is_binary(v) ->
+        parse_host_port(v, default)
 
       nil ->
-        {state.sock.address |> :inet.ntoa() |> to_string(), default}
+        case List.keyfind(headers, "host", 0) do
+          {_, v} -> parse_host_port(v, default)
+          nil -> {state.sock.address |> :inet.ntoa() |> to_string(), default}
+        end
+    end
+  end
+
+  defp parse_host_port("[" <> _ = v, default) do
+    case :binary.split(v, "]:") do
+      [h, p] -> {h <> "]", port(p, default)}
+      [h] -> {h, default}
+    end
+  end
+
+  defp parse_host_port(v, default) do
+    case :binary.split(v, ":") do
+      [h, p] -> {h, port(p, default)}
+      [h] -> {h, default}
     end
   end
 
@@ -947,7 +944,7 @@ defmodule MuroPlug.Handler do
     if Step.headersDone(buf) == true and known_end?(hend, buf) do
       try do
         views = Book.views(buf)
-        headers = HTTP.headers(binary_part(buf, 0, hend))
+        headers = HTTP.headers(binary_part(buf, 0, hend), views.abs_host)
 
         payload = %Adapter{
           socket: nil,

@@ -1,11 +1,26 @@
 defmodule MuroPlug.H2InlineTest do
-  # muro 0.27.8 writes `@compile {:inline, ...}` on the word helpers,
+  # muro 0.28.7 writes `@compile {:inline, ...}` on the word helpers,
   # and `Mix.Tasks.Compile.MuroInline` still recompiles each book with
   # the module-wide Erlang inliner (`:inline`, `{:inline_size, 100}`).
   # This checks the beams that mix wrote.
   use ExUnit.Case, async: true
 
-  @helpers [isNil: 1, same: 2, wnot: 1, wor: 2, wand: 2, has: 2, inRange: 3]
+  @helpers [
+    isNil: 1,
+    same: 2,
+    wnot: 1,
+    wor: 2,
+    wand: 2,
+    has: 2,
+    inRange: 3,
+    upNot: 1,
+    upOr: 2,
+    upAnd: 2,
+    upSame: 2,
+    u8not: 1,
+    u8or: 2,
+    u8same: 2
+  ]
 
   for {mod, _src, opts} <- Mix.Tasks.Compile.MuroInline.books(), mod != MuroPlug.Step do
     @mod mod

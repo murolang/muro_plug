@@ -7,20 +7,37 @@ defmodule MuroPlug.HTTP do
   Split a header block the book has validated into Plug's
   `[{lowercase_name, value}]`. `head` is the request line, the header
   lines, and the blank line (`hend` bytes). Values are trimmed of
-  optional whitespace, the same views as the book's `headerName` /
-  `headerValue` (test/headers_test.exs compares them).
+  optional whitespace, and on an http(s) absolute-form request any
+  `Host` field's value is the URI authority — the same views as the
+  book's `headerName` / `headerValue` (test/headers_test.exs compares
+  them).
   """
-  @spec headers(binary()) :: [{binary(), binary()}]
-  def headers(head) when is_binary(head) do
+  @spec headers(binary(), binary() | nil | :auto) :: [{binary(), binary()}]
+  def headers(head, abs_host \\ :auto) when is_binary(head) do
     case :binary.split(head, "\n") do
-      [_request_line, rest] -> split_lines(rest, [])
-      [_] -> []
+      [request_line, rest] ->
+        host = if abs_host == :auto, do: abs_host_of(request_line), else: abs_host
+        split_lines(rest, host, [])
+
+      [_] ->
+        []
     end
   end
 
-  defp split_lines(<<>>, acc), do: Enum.reverse(acc)
+  defp abs_host_of(line) do
+    case :binary.split(line, " ") do
+      [_method, <<c, _::binary>> = rest] when c in [?h, ?H] ->
+        [raw | _] = :binary.split(rest, " ")
+        if MuroPlug.Step.absGood(raw), do: MuroPlug.Step.absAuth(raw), else: nil
 
-  defp split_lines(bin, acc) do
+      _ ->
+        nil
+    end
+  end
+
+  defp split_lines(<<>>, _abs_host, acc), do: Enum.reverse(acc)
+
+  defp split_lines(bin, abs_host, acc) do
     {line, rest} =
       case :binary.split(bin, "\n") do
         [l, r] -> {l, r}
@@ -33,8 +50,13 @@ defmodule MuroPlug.HTTP do
 
       l ->
         case :binary.split(l, ":") do
-          [name, value] -> split_lines(rest, [{downcase(name), trim(value)} | acc])
-          [_] -> split_lines(rest, acc)
+          [name, value] ->
+            name = downcase(name)
+            value = if abs_host != nil and name == "host", do: abs_host, else: trim(value)
+            split_lines(rest, abs_host, [{name, value} | acc])
+
+          [_] ->
+            split_lines(rest, abs_host, acc)
         end
     end
   end
