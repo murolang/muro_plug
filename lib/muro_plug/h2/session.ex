@@ -17,43 +17,209 @@ defmodule MuroPlug.H2.Session do
   #   * an idle timer closes a connection with no traffic and no streams.
 
   alias MuroPlug.H2.{Connection, Worker}
-  alias MuroPlug.Telemetry
+  alias MuroPlug.{HTTP, Telemetry}
   alias ThousandIsland.Socket
+
+  @max_batch 64
+  @active_n 100
 
   defstruct [
     :conn,
     :socket,
     :plug,
     :scheme,
+    :scheme_atom,
     :peer,
     :sock,
     :idle,
     :timer,
     :seen,
+    :base_meta,
+    auth_cache: nil,
     workers: %{},
     sids: %{},
-    # `%{pid => %{span: span, req: octets, resp: octets}}`. `resp` is
-    # response body DATA the session has written. The session emits the
-    # request span's one ending. The worker only reports a normal stop.
+    # `%{sid => {span, req_octets, resp_octets, pending_async, stop_report}}`.
+    # `resp_octets` is response body DATA the session has written. The session
+    # emits the request span's one ending.
     spans: %{}
   ]
 
   @type t :: %__MODULE__{}
+
+  @doc """
+  Run an HTTP/2 connection in a dedicated receive loop with `{active, N}`
+  reads and `:sys` support, returning `{:close, session}` or
+  `{:error, reason, session}` for `ThousandIsland.Handler`.
+  """
+  @spec serve(Socket.t(), map(), binary()) :: {:close, t()} | {:error, term(), t()}
+  def serve(socket, opts, data) do
+    if socket.read_timer do
+      _ = Process.cancel_timer(socket.read_timer)
+    end
+
+    case start(socket, opts, data) do
+      {:close, session} ->
+        {:close, session}
+
+      {:continue, session} ->
+        case Socket.setopts(socket, active: @active_n) do
+          :ok ->
+            tags =
+              if Socket.secure?(socket),
+                do: {:ssl, :ssl_closed, :ssl_error, :ssl_passive},
+                else: {:tcp, :tcp_closed, :tcp_error, :tcp_passive}
+
+            loop(socket, session, parent_pid(), socket.socket, tags)
+
+          {:error, _} ->
+            {:close, session}
+        end
+    end
+  end
+
+  defp parent_pid do
+    case Process.get(:"$ancestors") do
+      [pid | _] when is_pid(pid) -> pid
+      [name | _] when is_atom(name) -> Process.whereis(name)
+      _ -> nil
+    end
+  end
+
+  defp loop(
+         socket,
+         %__MODULE__{} = s,
+         parent,
+         raw,
+         {data_tag, closed_tag, error_tag, passive_tag} = tags
+       ) do
+    receive do
+      {^data_tag, ^raw, data} ->
+        case flush(socket, %{s | conn: Connection.input(s.conn, data), seen: now()}) do
+          {:continue, s} -> loop(socket, s, parent, raw, tags)
+          {:close, s} -> {:close, s}
+        end
+
+      {:muro_h2, :send_async, sid, headers, data} ->
+        s = s |> apply_send_async(sid, headers, data) |> drain_batch(@max_batch)
+
+        case flush(socket, s) do
+          {:continue, s} -> loop(socket, s, parent, raw, tags)
+          {:close, s} -> {:close, s}
+        end
+
+      {:muro_h2, :span_stop, pid, sid, resp_conn, resp_bytes, err} ->
+        s = apply_span_stop(s, pid, sid, resp_conn, resp_bytes, err)
+
+        if s.conn.out == [] and s.conn.events == [] do
+          loop(socket, s, parent, raw, tags)
+        else
+          case flush(socket, s) do
+            {:continue, s} -> loop(socket, s, parent, raw, tags)
+            {:close, s} -> {:close, s}
+          end
+        end
+
+      {:muro_h2, :send, from, sid, headers, data} ->
+        s =
+          %{s | conn: Connection.respond(s.conn, sid, headers, data, from)}
+          |> drain_batch(@max_batch)
+
+        case flush(socket, s) do
+          {:continue, s} -> loop(socket, s, parent, raw, tags)
+          {:close, s} -> {:close, s}
+        end
+
+      {:muro_h2, :consumed, sid, n} ->
+        s = %{s | conn: Connection.consumed(s.conn, sid, n)} |> drain_batch(@max_batch)
+
+        case flush(socket, s) do
+          {:continue, s} -> loop(socket, s, parent, raw, tags)
+          {:close, s} -> {:close, s}
+        end
+
+      {^passive_tag, ^raw} ->
+        case Socket.setopts(socket, active: @active_n) do
+          :ok -> loop(socket, s, parent, raw, tags)
+          {:error, _} -> {:close, s}
+        end
+
+      {^closed_tag, ^raw} ->
+        {:close, s}
+
+      {^error_tag, ^raw, reason} ->
+        {:error, reason, s}
+
+      {:EXIT, ^parent, :shutdown} when parent != nil ->
+        handle_shutdown(socket, s)
+        {:close, %{s | spans: %{}}}
+
+      {:EXIT, ^parent, reason} when parent != nil ->
+        {:error, reason, s}
+
+      {:system, from, request} ->
+        :sys.handle_system_msg(request, from, parent, __MODULE__, [], {socket, s, raw, tags})
+
+      msg ->
+        case handle_info(msg, socket, s) do
+          {:noreply, s} -> loop(socket, s, parent, raw, tags)
+          {:close, s} -> {:close, s}
+        end
+    end
+  end
+
+  @doc false
+  def system_continue(parent, _debug, {socket, s, raw, tags}),
+    do: loop(socket, s, parent, raw, tags)
+
+  @doc false
+  def system_terminate(reason, _parent, _debug, {socket, s, _raw, _tags}) do
+    terminate(s)
+    _ = Socket.close(socket)
+    exit(reason)
+  end
+
+  @doc false
+  def system_code_change(misc, _module, _old_vsn, _extra), do: {:ok, misc}
+
+  @doc false
+  def system_get_state({socket, s, _raw, _tags}), do: {:ok, {socket, s}}
+
+  @doc false
+  def system_replace_state(fun, {socket, s, raw, tags}) do
+    {new_socket, new_s} = fun.({socket, s})
+    {:ok, {new_socket, new_s}, {new_socket, new_s, raw, tags}}
+  end
 
   @doc "A session for a connection whose first bytes (if any) are `data`."
   @spec start(Socket.t(), map(), binary()) :: {:continue | :close, t()}
   def start(socket, opts, data) do
     cfg = Map.merge(%{idle: opts.idle_timeout}, Map.new(opts.http2))
 
+    base_meta =
+      case Telemetry.connection_context(socket) do
+        nil -> %{plug: opts.plug, http_version: :"HTTP/2"}
+        ctx -> %{plug: opts.plug, http_version: :"HTTP/2", connection_telemetry_span_context: ctx}
+      end
+
+    scheme_atom =
+      case opts.scheme do
+        "https" -> :https
+        "http" -> :http
+        other when is_binary(other) -> String.to_atom(other)
+        other when is_atom(other) -> other
+      end
+
     session = %__MODULE__{
       conn: Connection.new(Map.drop(cfg, [:idle])),
       socket: socket,
       plug: opts.plug,
       scheme: opts.scheme,
+      scheme_atom: scheme_atom,
       peer: opts.peer,
       sock: opts.sock,
       idle: cfg.idle,
-      seen: now()
+      seen: now(),
+      base_meta: base_meta
     }
 
     session = arm(session)
@@ -72,39 +238,58 @@ defmodule MuroPlug.H2.Session do
 
   @doc "A process message: a worker's call, a worker's exit, or the idle timer."
   @spec handle_info(term(), Socket.t(), t()) :: {:noreply | :close, t()}
-  def handle_info({:muro_h2, :send, from, sid, headers, data}, socket, s),
-    do: noreply(socket, %{s | conn: Connection.respond(s.conn, sid, headers, data, from)})
+  def handle_info({:muro_h2, :send_async, sid, headers, data}, socket, s) do
+    s = s |> apply_send_async(sid, headers, data) |> drain_batch(@max_batch)
+    noreply(socket, s)
+  end
 
-  def handle_info({:muro_h2, :consumed, sid, n}, socket, s),
-    do: noreply(socket, %{s | conn: Connection.consumed(s.conn, sid, n)})
+  def handle_info({:muro_h2, :send, from, sid, headers, data}, socket, s) do
+    s =
+      %{s | conn: Connection.respond(s.conn, sid, headers, data, from)} |> drain_batch(@max_batch)
+
+    noreply(socket, s)
+  end
+
+  def handle_info({:muro_h2, :consumed, sid, n}, socket, s) do
+    s = %{s | conn: Connection.consumed(s.conn, sid, n)} |> drain_batch(@max_batch)
+    noreply(socket, s)
+  end
 
   def handle_info({:muro_h2, :reset, sid, code}, socket, s) do
     # A Plug that raises after the response has started sends
     # `:span_exception` and then this reset. Apply the exception before
     # the reset's cancel exits the worker, or that exit ends the span
     # as `:stop` with `error: :closed`.
-    s = absorb_span_reports(s)
+    s = absorb_span_for(s, sid)
     noreply(socket, %{s | conn: Connection.reset(s.conn, sid, code)})
   end
 
-  def handle_info({:muro_h2, :span_stop, pid, report}, _socket, s),
-    do: {:noreply, finish_span(s, pid, {:stop, report})}
+  def handle_info({:muro_h2, :span_stop, pid, sid, conn, resp_bytes, err}, socket, s) do
+    s = apply_span_stop(s, pid, sid, conn, resp_bytes, err)
+    if s.conn.out == [] and s.conn.events == [], do: {:noreply, s}, else: noreply(socket, s)
+  end
 
-  def handle_info({:muro_h2, :span_exception, pid, kind, reason, stack, meta}, _socket, s),
-    do: {:noreply, finish_span(s, pid, {:exception, kind, reason, stack, meta})}
+  def handle_info({:muro_h2, :span_exception, pid, sid, kind, reason, stack, conn}, _socket, s),
+    do: {:noreply, apply_span_exception(s, pid, sid, kind, reason, stack, conn)}
 
   def handle_info({:EXIT, pid, reason}, socket, s) do
-    # A stop or exception already queued ends the span. An exit with
-    # the span still stored means the worker was killed or crashed
-    # without reporting.
-    s = s |> absorb_span_reports() |> finish_span(pid, exit_ending(reason))
-
     case Map.pop(s.sids, pid) do
       {nil, _} ->
         {:noreply, s}
 
       {sid, sids} ->
         s = %{s | sids: sids, workers: Map.delete(s.workers, sid)}
+
+        # A stop or exception already queued ends the span. An exit with
+        # the span still stored means the worker was killed or crashed
+        # without reporting.
+        s =
+          if is_map_key(s.spans, sid) do
+            s |> absorb_span_for(sid) |> finish_span_sid(sid, exit_ending(reason))
+          else
+            s
+          end
+
         noreply(socket, %{s | conn: Connection.worker_exit(s.conn, sid, reason)})
     end
   end
@@ -136,14 +321,14 @@ defmodule MuroPlug.H2.Session do
         {_continue_or_close, s} -> s
       end
 
-    _ = s |> absorb_span_reports() |> close_open_spans()
+    _ = s |> absorb_all_spans() |> close_open_spans()
     :ok
   end
 
   @doc "The connection is over: end any open request span, then stop the workers."
   @spec terminate(t()) :: :ok
   def terminate(%__MODULE__{workers: workers} = s) do
-    _ = s |> absorb_span_reports() |> close_open_spans()
+    _ = s |> absorb_all_spans() |> close_open_spans()
     for {_sid, pid} <- workers, do: Process.exit(pid, {:shutdown, :closed})
     :ok
   end
@@ -153,14 +338,91 @@ defmodule MuroPlug.H2.Session do
   defp as_info({:continue, s}), do: {:noreply, s}
   defp as_info({:close, s}), do: {:close, s}
 
+  ## Batching queued worker writes before flushing the socket
+
+  defp drain_batch(s, 0), do: s
+
+  defp drain_batch(%__MODULE__{conn: conn} = s, n) do
+    if conn.out_size >= conn.cfg.out_pause or Connection.closing?(conn) do
+      s
+    else
+      case Process.info(self(), :message_queue_len) do
+        {:message_queue_len, 0} ->
+          s
+
+        _ ->
+          receive do
+            {:muro_h2, :send_async, sid, headers, data} ->
+              drain_batch(apply_send_async(s, sid, headers, data), n - 1)
+
+            {:muro_h2, :send, from, sid, headers, data} ->
+              drain_batch(
+                %{s | conn: Connection.respond(s.conn, sid, headers, data, from)},
+                n - 1
+              )
+
+            {:muro_h2, :consumed, sid, bytes} ->
+              drain_batch(%{s | conn: Connection.consumed(s.conn, sid, bytes)}, n - 1)
+
+            {:muro_h2, :span_stop, pid, sid, conn_val, resp_bytes, err} ->
+              drain_batch(apply_span_stop(s, pid, sid, conn_val, resp_bytes, err), n - 1)
+          after
+            0 -> s
+          end
+      end
+    end
+  end
+
+  defp apply_send_async(s, sid, headers, data) do
+    spans =
+      case s.spans do
+        %{^sid => {span, req, resp, pending, stop_report}} ->
+          Map.put(s.spans, sid, {span, req, resp, pending + 1, stop_report})
+
+        _ ->
+          s.spans
+      end
+
+    %{s | spans: spans, conn: Connection.respond(s.conn, sid, headers, data, {:async, sid})}
+  end
+
+  defp apply_span_stop(s, pid, sid, resp_conn, resp_bytes, err) do
+    workers = Map.delete(s.workers, sid)
+    sids = Map.delete(s.sids, pid)
+
+    conn =
+      if is_map_key(s.conn.streams, sid),
+        do: Connection.worker_done(s.conn, sid),
+        else: s.conn
+
+    s = %{s | workers: workers, sids: sids, conn: conn}
+
+    case s.spans do
+      %{^sid => {span, req, resp, 0, _}} ->
+        emit_stop_tuple(span, req, resp, resp_conn, resp_bytes, err)
+        %{s | spans: Map.delete(s.spans, sid)}
+
+      %{^sid => {span, req, resp, pending, _}} ->
+        %{
+          s
+          | spans: Map.put(s.spans, sid, {span, req, resp, pending, {resp_conn, resp_bytes, err}})
+        }
+
+      _ ->
+        s
+    end
+  end
+
+  defp apply_span_exception(s, _pid, sid, kind, reason, stack, resp_conn) do
+    finish_span_sid(s, sid, {:exception, kind, reason, stack, resp_conn})
+  end
+
   ## Writing what the connection owes
 
   # Write the queue, answer the workers waiting on it, act on events, and
   # go again if the connection stopped for a full queue.
   defp flush(socket, %__MODULE__{} = s) do
-    {events, conn} = Connection.take_events(s.conn)
-    {out, conn} = Connection.take_out(conn)
-    {resp_out, conn} = Connection.take_resp(conn)
+    {events, out, resp_out, conn} = Connection.take_all(s.conn)
     {replies, s} = apply_events(events, [], %{s | conn: conn})
 
     # Every queued frame has at least its 9-octet header, so an empty
@@ -168,8 +430,8 @@ defmodule MuroPlug.H2.Session do
     # write succeeds, and before the workers waiting on it resume.
     wrote = out != []
     result = if wrote, do: Socket.send(socket, out), else: :ok
-    s = if result == :ok, do: note_resp(s, resp_out), else: s
-    reply(replies, result)
+    s = if result == :ok and resp_out != [], do: note_resp(s, resp_out), else: s
+    s = if replies != [], do: deliver_replies(replies, result, s), else: s
 
     cond do
       result != :ok ->
@@ -201,6 +463,7 @@ defmodule MuroPlug.H2.Session do
   # still sending is read for a moment (at most half a second) before
   # the close.
   defp linger(socket) do
+    _ = Socket.setopts(socket, active: false)
     _ = Socket.shutdown(socket, :write)
     linger_read(socket, 5)
   end
@@ -226,6 +489,8 @@ defmodule MuroPlug.H2.Session do
 
   # Act on every event but the replies, in order; the replies wait for
   # the write and come back oldest first.
+  defp apply_events([], [], s), do: {[], s}
+  defp apply_events([], [single], s), do: {[single], s}
   defp apply_events([], replies, s), do: {:lists.reverse(replies), s}
 
   defp apply_events([{:reply, _, _} = r | rest], replies, s),
@@ -233,56 +498,75 @@ defmodule MuroPlug.H2.Session do
 
   defp apply_events([ev | rest], replies, s), do: apply_events(rest, replies, event(ev, s))
 
-  defp reply(replies, result) do
-    for {:reply, {pid, ref}, answer} <- replies do
-      send(pid, {ref, if(result == :ok, do: answer, else: {:error, :closed})})
-    end
+  defp deliver_replies([], _result, s), do: s
 
-    :ok
+  defp deliver_replies([{:reply, {:async, sid}, _answer} | rest], :ok, s) do
+    s =
+      case s.spans do
+        %{^sid => {span, req, resp, 1, {resp_conn, resp_bytes, err}}} ->
+          emit_stop_tuple(span, req, resp, resp_conn, resp_bytes, err)
+          %{s | spans: Map.delete(s.spans, sid)}
+
+        %{^sid => {span, req, resp, pending, stop_report}} ->
+          %{
+            s
+            | spans: Map.put(s.spans, sid, {span, req, resp, max(pending - 1, 0), stop_report})
+          }
+
+        _ ->
+          s
+      end
+
+    deliver_replies(rest, :ok, s)
+  end
+
+  defp deliver_replies([{:reply, {:async, _sid}, _answer} | rest], result, s),
+    do: deliver_replies(rest, result, s)
+
+  defp deliver_replies([{:reply, {pid, ref}, answer} | rest], result, s) do
+    send(pid, {ref, if(result == :ok, do: answer, else: {:error, :closed})})
+    deliver_replies(rest, result, s)
   end
 
   defp event({:request, req}, s) do
-    args = %{
-      req: req,
-      plug: s.plug,
-      scheme: s.scheme,
-      peer: s.peer,
-      sock: s.sock,
-      session: self(),
-      socket: s.socket
-    }
+    {host, port, s} = resolve_host_port(s, req.authority)
+    {date_sec, date} = HTTP.date_with_second()
+    {mod, plug_opts} = s.plug
+    sid = req.sid
 
-    # The child blocks until `:muro_h2_go`, so the span is stored
-    # before the Plug can finish. A body message that races ahead of
-    # `:go` stays queued for the worker's selective receive.
-    pid =
-      spawn_link(fn ->
-        receive do
-          {:muro_h2_go, run_args} -> Worker.run(run_args)
-        end
-      end)
+    conn0 =
+      Worker.open(
+        req,
+        self(),
+        s.socket,
+        s.peer,
+        s.sock,
+        s.scheme_atom,
+        host,
+        port,
+        date_sec,
+        date
+      )
 
-    conn = Worker.open(pid, args)
+    pid = :erlang.spawn_link(Worker, :run, [conn0, mod, plug_opts, self(), sid])
 
     # `:monotonic_time` is this moment: the HEADERS block is complete
     # and the Plug is about to run. HTTP/1 backdates to the first
     # accepted byte; HTTP/2 does not.
     span =
-      Telemetry.start_span(:request, %{}, request_meta(s, %{conn: conn}))
-
-    send(pid, {:muro_h2_go, Map.put(args, :conn, conn)})
+      Telemetry.start_span(:request, %{}, Map.put(s.base_meta, :conn, %{conn0 | owner: pid}))
 
     %{
       s
-      | workers: Map.put(s.workers, req.sid, pid),
-        sids: Map.put(s.sids, pid, req.sid),
-        spans: Map.put(s.spans, pid, %{span: span, req: 0, resp: 0})
+      | workers: Map.put(s.workers, sid, pid),
+        sids: Map.put(s.sids, pid, sid),
+        spans: Map.put(s.spans, sid, {span, 0, 0, 0, nil})
     }
   end
 
   # CONNECT, which the connection answers with 501 and no worker.
   defp event({:rejected, _sid, status}, s) do
-    span = Telemetry.start_span(:request, %{}, request_meta(s, %{}))
+    span = Telemetry.start_span(:request, %{}, s.base_meta)
 
     Telemetry.stop_span(span, %{req_body_bytes: 0, resp_body_bytes: 0}, %{
       status: status,
@@ -296,7 +580,7 @@ defmodule MuroPlug.H2.Session do
     case Map.get(s.workers, sid) do
       pid when is_pid(pid) ->
         send(pid, {:muro_h2_body, sid, msg})
-        count_req(s, pid, msg)
+        count_req(s, sid, msg)
 
       _ ->
         s
@@ -306,25 +590,41 @@ defmodule MuroPlug.H2.Session do
   defp event({:cancel, sid}, s) do
     # A report already queued (the worker's `:span_exception` before
     # its reset) ends the span before this exit can.
-    s = absorb_span_reports(s)
+    s = if is_map_key(s.spans, sid), do: absorb_span_for(s, sid), else: s
 
-    with pid when is_pid(pid) <- Map.get(s.workers, sid),
-         do: Process.exit(pid, {:shutdown, :stream_reset})
+    case Map.get(s.workers, sid) do
+      pid when is_pid(pid) ->
+        Process.exit(pid, {:shutdown, :stream_reset})
+        s
 
-    s
+      nil ->
+        finish_span_sid(s, sid, {:stop, nil, 0, :closed})
+    end
   end
 
-  defp count_req(s, pid, {:data, data}) when is_binary(data) do
+  defp resolve_host_port(%__MODULE__{auth_cache: {auth, host, port}} = s, auth),
+    do: {host, port, s}
+
+  defp resolve_host_port(s, auth) do
+    {host, port} = Worker.host_port(auth, s.sock)
+    {host, port, %{s | auth_cache: {auth, host, port}}}
+  end
+
+  defp count_req(s, sid, {:data, data}) when is_binary(data) do
     case s.spans do
-      %{^pid => info} ->
-        %{s | spans: Map.put(s.spans, pid, %{info | req: info.req + byte_size(data)})}
+      %{^sid => {span, req, resp, pending, stop_report}} ->
+        %{
+          s
+          | spans:
+              Map.put(s.spans, sid, {span, req + byte_size(data), resp, pending, stop_report})
+        }
 
       _ ->
         s
     end
   end
 
-  defp count_req(s, _pid, _msg), do: s
+  defp count_req(s, _sid, _msg), do: s
 
   # `resp_out` is what `Socket.send/2` just wrote. Attribute each DATA
   # payload to the stream's open span. A stream with no span (already
@@ -333,9 +633,12 @@ defmodule MuroPlug.H2.Session do
 
   defp note_resp(s, [{sid, n} | rest]) when is_integer(n) and n > 0 do
     s =
-      case s.workers do
-        %{^sid => pid} -> add_span_resp(s, pid, n)
-        _ -> s
+      case s.spans do
+        %{^sid => {span, req, resp, pending, stop_report}} ->
+          %{s | spans: Map.put(s.spans, sid, {span, req, resp + n, pending, stop_report})}
+
+        _ ->
+          s
       end
 
     note_resp(s, rest)
@@ -343,99 +646,61 @@ defmodule MuroPlug.H2.Session do
 
   defp note_resp(s, [_other | rest]), do: note_resp(s, rest)
 
-  defp add_span_resp(s, pid, n) do
-    case s.spans do
-      %{^pid => info} ->
-        %{s | spans: Map.put(s.spans, pid, %{info | resp: info.resp + n})}
-
-      _ ->
-        s
-    end
-  end
-
-  defp request_meta(s, extra) do
-    meta =
-      case Telemetry.connection_context(s.socket) do
-        nil -> %{plug: s.plug, http_version: :"HTTP/2"}
-        ctx -> %{plug: s.plug, http_version: :"HTTP/2", connection_telemetry_span_context: ctx}
-      end
-
-    Map.merge(meta, extra)
-  end
-
-  defp finish_span(s, pid, ending) do
-    case Map.pop(s.spans, pid) do
+  defp finish_span_sid(s, sid, ending) do
+    case Map.pop(s.spans, sid) do
       {nil, _} ->
         s
 
-      {info, spans} ->
-        emit_saved(info, ending_with_bytes(info, ending))
+      {{span, req, resp, _pending, _stop_report}, spans} ->
+        emit_ending(span, req, resp, ending)
         %{s | spans: spans}
     end
   end
 
-  # `info.resp` is DATA payload `Socket.send/2` has written. A worker
+  # `resp` is DATA payload `Socket.send/2` has written. A worker
   # tally can be smaller: `send_one/2` may write some DATA for a job and
   # `fail_job/3` then answer `{:error, :closed}` for the rest without
   # cancelling the worker, so the worker never counts those octets.
   # Once any DATA has been written, that session total is what `:stop`
   # and `:exception` report. Otherwise the worker's tally stands.
-  defp ending_with_bytes(info, {:stop, report}) do
-    {:stop, Map.put(report, :resp_body_bytes, resp_total(info, report))}
-  end
+  defp emit_ending(span, req, resp, {:stop, resp_conn, resp_bytes, err}),
+    do: emit_stop_tuple(span, req, resp, resp_conn, resp_bytes, err)
 
-  defp ending_with_bytes(info, {:exception, kind, reason, stack, meta}) do
-    {:exception, kind, reason, stack, Map.put(meta, :resp_body_bytes, resp_total(info, meta))}
-  end
-
-  defp resp_total(info, report) do
-    session = resp_of(info)
-
-    if session > 0 do
-      session
-    else
-      case report_resp(report) do
-        n when is_integer(n) and n >= 0 -> n
-        _ -> 0
-      end
-    end
-  end
-
-  defp report_resp(%{resp_body_bytes: n}), do: n
-  defp report_resp(_report), do: 0
-
-  defp resp_of(%{resp: n}) when is_integer(n) and n >= 0, do: n
-  defp resp_of(_info), do: 0
-
-  defp emit_saved(info, {:stop, report}) do
-    conn = report[:conn]
-
-    meta =
-      %{}
-      |> put_conn(conn)
-      |> put_status(conn)
-      |> put_error(report[:error])
-
-    Telemetry.stop_span(
-      info.span,
-      %{
-        req_body_bytes: info.req,
-        resp_body_bytes: report[:resp_body_bytes] || 0
-      },
-      meta
-    )
-  end
-
-  defp emit_saved(info, {:exception, kind, reason, stack, meta}) do
-    {resp, meta} = Map.pop(meta, :resp_body_bytes, 0)
-
+  defp emit_ending(span, req, resp, {:exception, kind, reason, stack, resp_conn}) do
     Telemetry.span_exception(
-      info.span,
+      span,
       kind,
       reason,
       stack,
-      put_conn(%{}, meta[:conn]),
-      %{req_body_bytes: info.req, resp_body_bytes: resp}
+      put_conn(%{}, resp_conn),
+      %{req_body_bytes: req, resp_body_bytes: resp}
+    )
+  end
+
+  defp emit_stop_tuple(span, req, resp, %Plug.Conn{status: status} = resp_conn, resp_bytes, nil)
+       when is_integer(status) do
+    bytes = if resp > 0, do: resp, else: resp_bytes
+
+    Telemetry.stop_span(
+      span,
+      %{req_body_bytes: req, resp_body_bytes: bytes},
+      %{conn: resp_conn, status: status}
+    )
+  end
+
+  defp emit_stop_tuple(span, req, resp, resp_conn, resp_bytes, err) do
+    bytes = if resp > 0, do: resp, else: resp_bytes
+
+    meta =
+      %{}
+      |> put_conn(resp_conn)
+      |> put_status(resp_conn)
+      |> put_error(err)
+
+    Telemetry.stop_span(
+      span,
+      %{req_body_bytes: req, resp_body_bytes: bytes},
+      meta
     )
   end
 
@@ -453,28 +718,42 @@ defmodule MuroPlug.H2.Session do
   # `:normal` with the span still stored did not report. End it as a
   # stop so the span cannot stay open. A shutdown kill is the stream
   # or the connection ending. Anything else is a crash.
-  defp exit_ending(:normal), do: {:stop, %{}}
-  defp exit_ending(:shutdown), do: {:stop, %{error: :closed}}
-  defp exit_ending({:shutdown, _}), do: {:stop, %{error: :closed}}
-  defp exit_ending(reason), do: {:exception, :exit, reason, [], %{}}
+  defp exit_ending(:normal), do: {:stop, nil, 0, nil}
+  defp exit_ending(:shutdown), do: {:stop, nil, 0, :closed}
+  defp exit_ending({:shutdown, _}), do: {:stop, nil, 0, :closed}
+  defp exit_ending(reason), do: {:exception, :exit, reason, [], nil}
 
-  defp absorb_span_reports(s) do
+  defp absorb_span_for(s, sid) do
     receive do
-      {:muro_h2, :span_stop, pid, report} ->
-        s |> finish_span(pid, {:stop, report}) |> absorb_span_reports()
+      {:muro_h2, :span_stop, _pid, ^sid, conn, resp_bytes, err} ->
+        s |> finish_span_sid(sid, {:stop, conn, resp_bytes, err}) |> absorb_span_for(sid)
 
-      {:muro_h2, :span_exception, pid, kind, reason, stack, meta} ->
-        s |> finish_span(pid, {:exception, kind, reason, stack, meta}) |> absorb_span_reports()
+      {:muro_h2, :span_exception, _pid, ^sid, kind, reason, stack, conn} ->
+        s
+        |> finish_span_sid(sid, {:exception, kind, reason, stack, conn})
+        |> absorb_span_for(sid)
+    after
+      0 -> s
+    end
+  end
+
+  defp absorb_all_spans(s) do
+    receive do
+      {:muro_h2, :span_stop, _pid, sid, conn, resp_bytes, err} ->
+        s |> finish_span_sid(sid, {:stop, conn, resp_bytes, err}) |> absorb_all_spans()
+
+      {:muro_h2, :span_exception, _pid, sid, kind, reason, stack, conn} ->
+        s |> finish_span_sid(sid, {:exception, kind, reason, stack, conn}) |> absorb_all_spans()
     after
       0 -> s
     end
   end
 
   defp close_open_spans(%{spans: spans} = s) do
-    Enum.each(spans, fn {_pid, info} ->
+    Enum.each(spans, fn {_sid, {span, req, resp, _pending, _stop_report}} ->
       Telemetry.stop_span(
-        info.span,
-        %{req_body_bytes: info.req, resp_body_bytes: resp_of(info)},
+        span,
+        %{req_body_bytes: req, resp_body_bytes: resp},
         %{error: :closed}
       )
     end)

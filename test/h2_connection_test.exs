@@ -186,5 +186,114 @@ defmodule MuroPlug.H2ConnectionTest do
                  128
                )
     end
+
+    test "encode_with_table/2 indexes repeated fields and stays in sync with HPAX" do
+      fields = [
+        {":status", "200"},
+        {"cache-control", "max-age=0, private, must-revalidate"},
+        {"content-type", "text/plain; charset=utf-8"},
+        {"content-length", "2"},
+        {"date", "Tue, 16 Dec 2026 06:00:00 GMT"}
+      ]
+
+      enc = Headers.new_enc_table(4096)
+      dec = HPAX.new(4096)
+
+      {enc, b1} = Headers.encode_with_table(enc, fields)
+      {:ok, d1, dec} = HPAX.decode(b1, dec)
+      assert d1 == fields
+
+      {enc, b2} = Headers.encode_with_table(enc, fields)
+      {:ok, d2, _dec} = HPAX.decode(b2, dec)
+      assert d2 == fields
+      # On a warm table all 5 fields encode as single-byte indexed entries.
+      assert byte_size(b2) == 5
+      assert byte_size(b2) < byte_size(b1)
+      assert enc.count == 4
+    end
+
+    test "encode_with_table/2 never indexes sensitive headers and evicts cleanly" do
+      enc = Headers.new_enc_table(160)
+      dec = HPAX.new(160)
+
+      f1 = [
+        {":status", "200"},
+        {"set-cookie", "sid=secret"},
+        {"authorization", "Bearer tok"},
+        {"x-a", String.duplicate("a", 40)},
+        {"x-b", String.duplicate("b", 40)},
+        {"x-c", String.duplicate("c", 40)}
+      ]
+
+      {enc, b1} = Headers.encode_with_table(enc, f1)
+      {:ok, d1, dec} = HPAX.decode(b1, dec)
+      assert d1 == f1
+      refute Map.has_key?(enc.by_pair, {"set-cookie", "sid=secret"})
+      refute Map.has_key?(enc.by_pair, {"authorization", "Bearer tok"})
+      assert enc.used <= 160
+
+      # Second block still decodes cleanly after earlier entries evicted.
+      f2 = [{":status", "200"}, {"x-c", String.duplicate("c", 40)}, {"x-a", "fresh"}]
+      {enc, b2} = Headers.encode_with_table(enc, f2)
+      {:ok, d2, _dec} = HPAX.decode(b2, dec)
+      assert d2 == f2
+      assert enc.used <= 160
+    end
+
+    test "resize_enc_table/2 emits RFC 7541 size updates on shrink, zero, and shrink-then-grow" do
+      enc = Headers.new_enc_table(4096)
+      dec = HPAX.new(4096)
+
+      f1 = [{":status", "200"}, {"x-k", "value-1"}, {"x-m", "value-2"}]
+      {enc, b1} = Headers.encode_with_table(enc, f1)
+      {:ok, ^f1, dec} = HPAX.decode(b1, dec)
+
+      # Shrink to 64, then grow to 512 before the next block: must emit 64 then 512.
+      enc = enc |> Headers.resize_enc_table(64) |> Headers.resize_enc_table(512)
+      dec = HPAX.resize(dec, 512)
+      f2 = [{":status", "200"}, {"x-k", "value-1"}, {"x-n", "value-3"}]
+      {enc, b2} = Headers.encode_with_table(enc, f2)
+      {:ok, ^f2, dec} = HPAX.decode(b2, dec)
+      assert enc.cap == 512
+      assert enc.cap_dirty == false
+
+      # Shrink to 0: table empties and nothing is indexed.
+      enc = Headers.resize_enc_table(enc, 0)
+      dec = HPAX.resize(dec, 0)
+      {enc, b3} = Headers.encode_with_table(enc, f2)
+      {:ok, ^f2, dec} = HPAX.decode(b3, dec)
+      assert enc.count == 0
+      assert enc.used == 0
+
+      # Grow back to 4096 from 0: must emit size update 4096 and resume indexing.
+      enc = Headers.resize_enc_table(enc, 4096)
+      dec = HPAX.resize(dec, 4096)
+      {enc, b4} = Headers.encode_with_table(enc, f2)
+      {:ok, ^f2, _dec} = HPAX.decode(b4, dec)
+      assert enc.count == 2
+    end
+  end
+
+  test "SETTINGS_HEADER_TABLE_SIZE updates the connection's response encoder table" do
+    c = Connection.new()
+    {_, c} = out(c)
+
+    c =
+      Connection.input(
+        c,
+        H2Raw.preface() <>
+          H2Raw.frame(:settings, 0, 0, <<1::16, 0::32>>) <>
+          H2Raw.frame(:headers, 5, 1, request_block("/"))
+      )
+
+    {_, c} = out(c)
+    {_, c} = Connection.take_events(c)
+
+    fields = [{":status", "200"}, {"content-length", "2"}, {"x-custom", "abc"}]
+    c = Connection.respond(c, 1, {:headers_fields, fields, false}, {"ok", true}, :from)
+    {[{1, 4, 1, block}, {0, 1, 1, "ok"}], c} = out(c)
+    assert c.enc.cap == 0
+    assert c.enc.count == 0
+    assert {:ok, ^fields, _} = HPAX.decode(block, HPAX.new(0))
   end
 end

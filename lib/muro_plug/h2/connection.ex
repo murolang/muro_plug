@@ -55,6 +55,8 @@ defmodule MuroPlug.H2.Connection do
 
   @rst_window_ms 10_000
   @rst_limit 1_000
+  # RFC 9113 6.5.2: SETTINGS_HEADER_TABLE_SIZE.
+  @set_header_table 1
   # RFC 9113 6.9: a WINDOW_UPDATE increment is a 31-bit integer.
   @max_window 0x7FFFFFFF
 
@@ -80,7 +82,8 @@ defmodule MuroPlug.H2.Connection do
               discard: false,
               total: 0,
               pending_wu: 0,
-              job: nil
+              job: nil,
+              worker_done: false
   end
 
   alias __MODULE__.Strm
@@ -102,7 +105,10 @@ defmodule MuroPlug.H2.Connection do
             recv_conn: 65_535,
             conn_pending: 0,
             dec: nil,
+            enc: nil,
             streams: %{},
+            active_streams: 0,
+            closed_sids: [],
             jobs: [],
             out: [],
             out_size: 0,
@@ -136,7 +142,11 @@ defmodule MuroPlug.H2.Connection do
   def new(opts \\ %{}) do
     cfg = config(opts)
 
-    %__MODULE__{cfg: cfg, dec: Headers.new_table(cfg.header_table_size)}
+    %__MODULE__{
+      cfg: cfg,
+      dec: Headers.new_table(cfg.header_table_size),
+      enc: Headers.new_enc_table(4_096)
+    }
     |> put_frame(@settings, 0, 0, settings_payload(cfg))
   end
 
@@ -155,7 +165,8 @@ defmodule MuroPlug.H2.Connection do
 
   @doc "The frames queued so far, as iodata, and the connection with an empty queue."
   @spec take_out(t()) :: {iodata(), t()}
-  def take_out(%__MODULE__{out: out} = c), do: {:lists.reverse(out), %{c | out: [], out_size: 0}}
+  def take_out(%__MODULE__{out: []} = c), do: {[], c}
+  def take_out(%__MODULE__{out: out} = c), do: {rev_fast(out), %{c | out: [], out_size: 0}}
 
   @doc """
   Response DATA payload octets queued since the last take, oldest first.
@@ -165,12 +176,27 @@ defmodule MuroPlug.H2.Connection do
   succeeds. An empty DATA frame (end of stream, no payload) is omitted.
   """
   @spec take_resp(t()) :: {[{pos_integer(), non_neg_integer()}], t()}
-  def take_resp(%__MODULE__{resp_out: resp} = c),
-    do: {:lists.reverse(resp), %{c | resp_out: []}}
+  def take_resp(%__MODULE__{resp_out: []} = c), do: {[], c}
+  def take_resp(%__MODULE__{resp_out: resp} = c), do: {rev_fast(resp), %{c | resp_out: []}}
 
   @doc "The events so far, oldest first."
   @spec take_events(t()) :: {list(), t()}
-  def take_events(%__MODULE__{events: ev} = c), do: {:lists.reverse(ev), %{c | events: []}}
+  def take_events(%__MODULE__{events: []} = c), do: {[], c}
+  def take_events(%__MODULE__{events: ev} = c), do: {rev_fast(ev), %{c | events: []}}
+
+  @doc false
+  @spec take_all(t()) :: {list(), iodata(), [{pos_integer(), non_neg_integer()}], t()}
+  def take_all(%__MODULE__{events: [], out: [], resp_out: []} = c), do: {[], [], [], c}
+
+  def take_all(%__MODULE__{events: ev, out: out, resp_out: resp} = c) do
+    {rev_fast(ev), rev_fast(out), rev_fast(resp),
+     %{c | events: [], out: [], out_size: 0, resp_out: []}}
+  end
+
+  defp rev_fast([]), do: []
+  defp rev_fast([a]), do: [a]
+  defp rev_fast([b, a]), do: [a, b]
+  defp rev_fast(list), do: :lists.reverse(list)
 
   @doc "True when the connection will send nothing more after the queue is written."
   @spec closing?(t()) :: boolean()
@@ -189,6 +215,7 @@ defmodule MuroPlug.H2.Connection do
   @doc "Plaintext bytes from the peer."
   @spec input(t(), binary()) :: t()
   def input(%__MODULE__{goaway: g} = c, _data) when g != nil, do: c
+  def input(%__MODULE__{inb: <<>>} = c, data), do: drive(%{c | inb: data})
   def input(%__MODULE__{} = c, data), do: drive(%{c | inb: <<c.inb::binary, data::binary>>})
 
   @doc "Continue after the queue was written."
@@ -230,36 +257,193 @@ defmodule MuroPlug.H2.Connection do
     end
   end
 
-  defp respond_headers(c, s, {:headers, block, es}, data, from) do
-    ev = if es, do: :evSendHeadersEnd, else: :evSendHeaders
-
-    case send_event(s, ev) do
-      {:ok, st} ->
-        s = %{s | st: st, end_sent: es}
-        c = c |> put_stream(s) |> put_block(s.id, block, es)
-        if es, do: reply(c, from, :ok), else: respond_data(c, s, data, from)
+  defp respond_headers(c, s, {:inform_fields, fields}, data, from) do
+    case send_event(s, :evSendHeaders) do
+      {:ok, _st} ->
+        {enc, block} = Headers.encode_with_table(c.enc, fields)
+        %{c | enc: enc} |> put_block(s.id, block, false) |> respond_data(s, data, from)
 
       :error ->
         reply(c, from, {:error, :closed})
     end
   end
 
+  defp respond_headers(c, s, {:headers, block, es}, data, from) do
+    ev = if es, do: :evSendHeadersEnd, else: :evSendHeaders
+
+    case send_event(s, ev) do
+      {:ok, st} ->
+        finish_respond_headers(c, s, st, block, es, data, from)
+
+      :error ->
+        reply(c, from, {:error, :closed})
+    end
+  end
+
+  defp respond_headers(c, s, {:headers_fields, fields, es}, data, from) do
+    ev = if es, do: :evSendHeadersEnd, else: :evSendHeaders
+
+    case send_event(s, ev) do
+      {:ok, st} ->
+        {enc, block} = Headers.encode_with_table(c.enc, fields)
+        finish_respond_headers(%{c | enc: enc}, s, st, block, es, data, from)
+
+      :error ->
+        reply(c, from, {:error, :closed})
+    end
+  end
+
+  defp finish_respond_headers(c, s, st, block, true, _data, from) do
+    s = %{s | st: st, end_sent: true}
+
+    c
+    |> put_block(s.id, block, true)
+    |> finish_or_put_stream(s)
+    |> reply(from, :ok)
+  end
+
+  defp finish_respond_headers(
+         %__MODULE__{jobs: [], goaway: nil, peer_max_frame: max} = c,
+         s,
+         st,
+         block,
+         false,
+         {body, true} = data,
+         from
+       )
+       when is_binary(body) and byte_size(block) <= max and byte_size(body) <= 256 and
+              byte_size(body) <= max and c.out_size < c.cfg.out_pause do
+    n = byte_size(body)
+    a = Sem.dataSend(wrap(c.send_conn), wrap(s.send_win), max, n)
+
+    with 0 <- Sem.acctClass(a),
+         {:ok, st2} <- send_event(%{s | st: st}, :evSendDataEnd) do
+      blen = byte_size(block)
+      sid = s.id
+      hflags = Frame.flagEndHeaders()
+      dflags = Frame.flagEndStream()
+
+      wire =
+        <<Frame.encOctet(blen, @headers, hflags, sid, 0),
+          Frame.encOctet(blen, @headers, hflags, sid, 1),
+          Frame.encOctet(blen, @headers, hflags, sid, 2),
+          Frame.encOctet(blen, @headers, hflags, sid, 3),
+          Frame.encOctet(blen, @headers, hflags, sid, 4),
+          Frame.encOctet(blen, @headers, hflags, sid, 5),
+          Frame.encOctet(blen, @headers, hflags, sid, 6),
+          Frame.encOctet(blen, @headers, hflags, sid, 7),
+          Frame.encOctet(blen, @headers, hflags, sid, 8), block::binary,
+          Frame.encOctet(n, @data, dflags, sid, 0), Frame.encOctet(n, @data, dflags, sid, 1),
+          Frame.encOctet(n, @data, dflags, sid, 2), Frame.encOctet(n, @data, dflags, sid, 3),
+          Frame.encOctet(n, @data, dflags, sid, 4), Frame.encOctet(n, @data, dflags, sid, 5),
+          Frame.encOctet(n, @data, dflags, sid, 6), Frame.encOctet(n, @data, dflags, sid, 7),
+          Frame.encOctet(n, @data, dflags, sid, 8), body::binary>>
+
+      c =
+        %{c | send_conn: signed(Sem.acctConn(a))}
+        |> push(wire, 18 + blen + n)
+        |> note_resp_out(sid, n)
+
+      s = %{s | send_win: signed(Sem.acctStream(a)), st: st2, end_sent: true}
+
+      c
+      |> finish_or_put_stream(s)
+      |> reply(from, :ok)
+    else
+      _ ->
+        s = %{s | st: st, end_sent: false}
+        c |> put_block(s.id, block, false) |> respond_data_direct(s, data, from)
+    end
+  end
+
+  defp finish_respond_headers(c, s, st, block, false, data, from) do
+    s = %{s | st: st, end_sent: false}
+    c |> put_block(s.id, block, false) |> respond_data_direct(s, data, from)
+  end
+
   defp respond_data(c, _s, nil, from), do: reply(c, from, :ok)
 
   defp respond_data(c, s, {data, es}, from) do
     s = fetch(c, s.id)
-    bin = IO.iodata_to_binary(data)
+    respond_data_direct(c, s, {data, es}, from)
+  end
+
+  defp respond_data_direct(c, s, nil, from), do: c |> put_stream(s) |> reply(from, :ok)
+
+  defp respond_data_direct(c, nil, _data, from), do: reply(c, from, {:error, :closed})
+
+  defp respond_data_direct(c, %Strm{rst_sent: true}, _data, from),
+    do: reply(c, from, {:error, :closed})
+
+  defp respond_data_direct(c, s, {data, es}, from) do
+    bin = if is_binary(data), do: data, else: IO.iodata_to_binary(data)
+    n = byte_size(bin)
 
     cond do
-      s == nil or s.rst_sent ->
-        reply(c, from, {:error, :closed})
+      n == 0 and not es ->
+        c |> put_stream(s) |> reply(from, :ok)
 
-      bin == <<>> and not es ->
-        reply(c, from, :ok)
+      c.jobs == [] and n <= c.peer_max_frame and c.out_size < c.cfg.out_pause and
+          c.goaway == nil ->
+        a = Sem.dataSend(wrap(c.send_conn), wrap(s.send_win), c.peer_max_frame, n)
+
+        if Sem.acctClass(a) == 0 do
+          ev = if es, do: :evSendDataEnd, else: :evSendData
+
+          case send_event(s, ev) do
+            {:ok, st} ->
+              flags = if es, do: Frame.flagEndStream(), else: 0
+
+              c =
+                %{c | send_conn: signed(Sem.acctConn(a))}
+                |> push(frame(@data, flags, s.id, bin, n), 9 + n)
+                |> note_resp_out(s.id, n)
+
+              s = %{s | send_win: signed(Sem.acctStream(a)), st: st, end_sent: s.end_sent or es}
+
+              c
+              |> finish_or_put_stream(s)
+              |> reply(from, :ok)
+
+            :error ->
+              c |> put_stream(s) |> reply(from, {:error, :closed})
+          end
+        else
+          enqueue_data(c, s, bin, es, from)
+        end
 
       true ->
-        job = %{data: bin, off: 0, es: es, from: from}
-        put_stream(%{c | jobs: c.jobs ++ [s.id]}, %{s | job: job})
+        enqueue_data(c, s, bin, es, from)
+    end
+  end
+
+  defp enqueue_data(c, s, bin, es, from) do
+    job = %{data: bin, off: 0, es: es, from: from}
+    put_stream(%{c | jobs: c.jobs ++ [s.id]}, %{s | job: job})
+  end
+
+  @doc "A handler completed cleanly while its stream may still be open."
+  @spec worker_done(t(), pos_integer()) :: t()
+  def worker_done(%__MODULE__{} = c, sid) do
+    case Map.get(c.streams, sid) do
+      nil ->
+        c
+
+      %Strm{rst_sent: true} ->
+        c
+
+      %Strm{job: job} = s when job != nil ->
+        put_stream(c, %{s | worker_done: true})
+
+      %Strm{} = s ->
+        c =
+          cond do
+            not s.end_sent -> stream_rst(c, s, @internal_error)
+            not s.end_recv -> stream_rst(c, s, @no_error)
+            true -> c
+          end
+
+        drive_out(c)
     end
   end
 
@@ -278,15 +462,15 @@ defmodule MuroPlug.H2.Connection do
   @doc "A handler ended; if its response is not finished, the stream is reset."
   @spec worker_exit(t(), pos_integer(), term()) :: t()
   def worker_exit(%__MODULE__{} = c, sid, reason) do
-    c =
-      case Map.get(c.streams, sid) do
-        nil ->
-          c
+    case Map.get(c.streams, sid) do
+      nil ->
+        c
 
-        %Strm{rst_sent: true} ->
-          c
+      %Strm{rst_sent: true} ->
+        c
 
-        %Strm{} = s ->
+      %Strm{} = s ->
+        c =
           cond do
             not clean_exit?(reason) -> stream_rst(c, s, @internal_error)
             not s.end_sent -> stream_rst(c, s, @internal_error)
@@ -295,9 +479,9 @@ defmodule MuroPlug.H2.Connection do
             not s.end_recv -> stream_rst(c, s, @no_error)
             true -> c
           end
-      end
 
-    drive_out(c)
+        drive_out(c)
+    end
   end
 
   defp clean_exit?(:normal), do: true
@@ -382,7 +566,9 @@ defmodule MuroPlug.H2.Connection do
         partial(c, cls, ty, flags, sid, code, total)
       else
         payload = binary_part(inb, 9, len)
-        c = %{c | inb: binary_part(inb, total, byte_size(inb) - total)}
+        rem_size = byte_size(inb) - total
+        next_inb = if rem_size == 0, do: <<>>, else: binary_part(inb, total, rem_size)
+        c = %{c | inb: next_inb}
         c = handle_frame(c, cls, code, ty, flags, sid, payload)
 
         c =
@@ -390,7 +576,7 @@ defmodule MuroPlug.H2.Connection do
             do: %{c | expect: Frame.nextExpect(ty, flags, sid, c.expect)},
             else: c
 
-        {:cont, c}
+        if c.inb == <<>>, do: {:wait, c}, else: {:cont, c}
       end
     end
   end
@@ -635,10 +821,11 @@ defmodule MuroPlug.H2.Connection do
       id == Frame.setMaxFrame() ->
         if Frame.maxFrameOk(val), do: {:ok, %{c | peer_max_frame: val}}, else: {:ok, c}
 
+      id == @set_header_table ->
+        {:ok, %{c | enc: Headers.resize_enc_table(c.enc, val)}}
+
       true ->
-        # The header table size sizes a peer's decoder, and this encoder
-        # keeps no table. Push, concurrency and the rest do not bind a
-        # server.
+        # Push, concurrency and the rest do not bind a server.
         {:ok, c}
     end
   end
@@ -646,19 +833,113 @@ defmodule MuroPlug.H2.Connection do
   ## HEADERS, CONTINUATION, and the request they make
 
   defp open_stream(c, flags, sid, payload) do
-    ev = if Frame.has(flags, Frame.flagEndStream()), do: :evRecvHeadersEnd, else: :evRecvHeaders
+    es = Frame.has(flags, Frame.flagEndStream())
+    ev = if es, do: :evRecvHeadersEnd, else: :evRecvHeaders
+    st0 = implied_state(c, sid, nil)
 
     # A new stream: the book says whether a HEADERS may open it.
-    case Frame.fault(implied_state(c, sid, nil), ev) do
+    case Frame.fault(st0, ev) do
       :fNone ->
-        too_many = active_count(c) >= c.cfg.max_concurrent_streams or c.peer_goaway
-        c = put_stream(%{c | last_sid: max(sid, c.last_sid)}, new_stream(c, sid))
-        {_, _, c, s} = state_recv(c, @headers, flags, sid)
-        continue(c, s, flags, payload, too_many)
+        too_many = c.active_streams >= c.cfg.max_concurrent_streams or c.peer_goaway
+        st1 = Frame.next(st0, ev)
+        s = %{new_stream(c, sid) | st: st1, hdr_es: es}
+        c = %{c | last_sid: max(sid, c.last_sid)}
+
+        cond do
+          too_many ->
+            c = c |> put_stream(s) |> stream_rst(s, @refused_stream)
+            c |> put_block_drop(sid) |> take_hdr_frag(sid, flags, payload, true)
+
+          Frame.has(flags, Frame.flagEndHeaders()) ->
+            open_complete_headers(c, s, flags, payload, es)
+
+          true ->
+            c |> put_stream(s) |> take_hdr_frag(sid, flags, payload, true)
+        end
 
       f ->
         code = code_of(Frame.faultCode(f))
         if Frame.faultClass(f) == :clsConn, do: goaway(c, code), else: emit_rst(c, sid, code)
+    end
+  end
+
+  defp open_complete_headers(c, s, flags, payload, es) do
+    case fragment(payload, flags, true) do
+      :error ->
+        goaway(c, @protocol_error)
+
+      {:ok, frag} when byte_size(frag) > c.cfg.max_header_block ->
+        goaway(c, @enhance_your_calm)
+
+      {:ok, frag} ->
+        case Headers.decode(c.dec, frag, :mRequest, true, c.cfg.max_fields) do
+          {:error, code} ->
+            goaway(c, code)
+
+          {:ok, table, fields, hs} ->
+            c = %{c | dec: table}
+            hs = Sem.blockEnd(:mRequest, hs)
+
+            case Sem.hsFault(hs) do
+              0 ->
+                s = %{
+                  s
+                  | has_len: Sem.hsHasLength(hs),
+                    length: Sem.hsLength(hs),
+                    headers_done: true
+                }
+
+                start_new_request(c, s, fields, es)
+
+              _fault ->
+                c |> put_stream(s) |> stream_rst(s, Sem.hsCode(hs))
+            end
+        end
+    end
+  end
+
+  defp start_new_request(c, s, fields, es) do
+    {method, scheme, authority, path, headers} = extract_request(fields)
+
+    if method == "CONNECT" do
+      c |> put_stream(s) |> reject(s, 501)
+    else
+      req = %{
+        sid: s.id,
+        method: method,
+        scheme: scheme,
+        authority: authority,
+        path: path,
+        headers: headers,
+        content_length: if(s.has_len == 1, do: s.length),
+        end_stream: es
+      }
+
+      cond do
+        es ->
+          s = %{s | end_recv: true}
+
+          case Sem.finishStream(s.has_len, s.length, 0) do
+            0 ->
+              c |> put_new_stream(s) |> event({:request, req})
+
+            fault ->
+              c
+              |> put_new_stream(s)
+              |> event({:request, req})
+              |> stream_rst(s, Sem.faultCode(fault))
+          end
+
+        s.has_len == 1 and s.length > c.cfg.max_body ->
+          # The body cannot fit: say so now, and drop what follows.
+          c
+          |> put_new_stream(%{s | discard: true})
+          |> event({:request, req})
+          |> event({:body, s.id, {:error, :too_large}})
+
+        true ->
+          c |> put_new_stream(s) |> event({:request, req})
+      end
     end
   end
 
@@ -735,7 +1016,13 @@ defmodule MuroPlug.H2.Connection do
     drop = s.block_drop or s.rst_sent
     # A second block is the trailers (RFC 9113 8.1): it must end the stream.
     trailer = s.headers_done and not drop
-    block = s.hdr |> :lists.reverse() |> IO.iodata_to_binary()
+
+    block =
+      case s.hdr do
+        [single] -> single
+        parts -> parts |> :lists.reverse() |> IO.iodata_to_binary()
+      end
+
     s = %{s | hdr: [], hdr_len: 0, block_drop: false}
     c = put_stream(c, s)
 
@@ -815,9 +1102,7 @@ defmodule MuroPlug.H2.Connection do
   defp accept(s, :mTrailer, _fields, _hs), do: s
 
   defp start_request(c, s) do
-    {pseudo, regular} = Enum.split_while(s.fields, fn {n, _} -> String.starts_with?(n, ":") end)
-    pseudo = Map.new(pseudo)
-    method = Map.fetch!(pseudo, ":method")
+    {method, scheme, authority, path, headers} = extract_request(s.fields)
     s = %{s | fields: nil}
     c = put_stream(c, s)
 
@@ -827,10 +1112,10 @@ defmodule MuroPlug.H2.Connection do
       req = %{
         sid: s.id,
         method: method,
-        scheme: Map.fetch!(pseudo, ":scheme"),
-        authority: Map.get(pseudo, ":authority"),
-        path: Map.fetch!(pseudo, ":path"),
-        headers: request_headers(regular, Map.get(pseudo, ":authority")),
+        scheme: scheme,
+        authority: authority,
+        path: path,
+        headers: headers,
         content_length: if(s.has_len == 1, do: s.length),
         end_stream: s.hdr_es
       }
@@ -846,21 +1131,46 @@ defmodule MuroPlug.H2.Connection do
     end
   end
 
-  # Plug's header list: cookie fields joined (RFC 9113 8.2.3), and the
-  # authority as `host` when the request carries none.
-  defp request_headers(regular, authority) do
-    {cookies, others} = Enum.split_with(regular, fn {n, _} -> n == "cookie" end)
+  # Single pass over decoded fields: extract pseudo-headers, join cookies
+  # (RFC 9113 8.2.3), and add `:authority` as `host` when none is present.
+  defp extract_request(fields),
+    do: extract_fields(fields, nil, nil, nil, nil, [], false, [])
 
+  defp extract_fields([{":method", v} | rest], _m, sc, au, pa, ck, hh, reg),
+    do: extract_fields(rest, v, sc, au, pa, ck, hh, reg)
+
+  defp extract_fields([{":scheme", v} | rest], m, _sc, au, pa, ck, hh, reg),
+    do: extract_fields(rest, m, v, au, pa, ck, hh, reg)
+
+  defp extract_fields([{":authority", v} | rest], m, sc, _au, pa, ck, hh, reg),
+    do: extract_fields(rest, m, sc, v, pa, ck, hh, reg)
+
+  defp extract_fields([{":path", v} | rest], m, sc, au, _pa, ck, hh, reg),
+    do: extract_fields(rest, m, sc, au, v, ck, hh, reg)
+
+  defp extract_fields([{"cookie", v} | rest], m, sc, au, pa, ck, hh, reg),
+    do: extract_fields(rest, m, sc, au, pa, [v | ck], hh, reg)
+
+  defp extract_fields([{"host", _} = pair | rest], m, sc, au, pa, ck, _hh, reg),
+    do: extract_fields(rest, m, sc, au, pa, ck, true, [pair | reg])
+
+  defp extract_fields([pair | rest], m, sc, au, pa, ck, hh, reg),
+    do: extract_fields(rest, m, sc, au, pa, ck, hh, [pair | reg])
+
+  defp extract_fields([], m, sc, au, pa, ck, hh, reg) do
     others =
-      case cookies do
-        [] -> others
-        [one] -> others ++ [one]
-        many -> others ++ [{"cookie", Enum.map_join(many, "; ", &elem(&1, 1))}]
+      case ck do
+        [] -> :lists.reverse(reg)
+        [one] -> :lists.reverse([{"cookie", one} | reg])
+        many -> :lists.reverse([{"cookie", many |> :lists.reverse() |> Enum.join("; ")} | reg])
       end
 
-    if authority not in [nil, ""] and not List.keymember?(others, "host", 0),
-      do: [{"host", authority} | others],
-      else: others
+    headers =
+      if au not in [nil, ""] and not hh,
+        do: [{"host", au} | others],
+        else: others
+
+    {m, sc, au, pa, headers}
   end
 
   ## DATA
@@ -1043,6 +1353,17 @@ defmodule MuroPlug.H2.Connection do
 
   # HEADERS, then CONTINUATION as the peer's frame size needs, with
   # nothing between them (RFC 9113 4.3).
+  defp put_block(%__MODULE__{peer_max_frame: max} = c, sid, block, es)
+       when byte_size(block) <= max do
+    flags =
+      if es,
+        do: Frame.flagEndHeaders() + Frame.flagEndStream(),
+        else: Frame.flagEndHeaders()
+
+    len = byte_size(block)
+    push(c, frame(@headers, flags, sid, block, len), 9 + len)
+  end
+
   defp put_block(c, sid, block, es) do
     chunks = chunk_block(block, c.peer_max_frame)
     last = length(chunks) - 1
@@ -1113,7 +1434,14 @@ defmodule MuroPlug.H2.Connection do
             s = %{s | send_win: signed(Sem.acctStream(a)), st: st}
 
             if last do
-              c = c |> put_stream(%{s | job: nil, end_sent: s.end_sent or es}) |> drop_job(sid)
+              s = %{s | job: nil, end_sent: s.end_sent or es}
+              c = c |> put_stream(s) |> drop_job(sid)
+
+              c =
+                if s.worker_done and s.end_sent and not s.end_recv and not s.rst_sent,
+                  do: stream_rst(c, s, @no_error),
+                  else: c
+
               {reply(c, from, :ok), true}
             else
               {put_stream(c, %{s | job: %{job | off: off + n}}), true}
@@ -1145,7 +1473,77 @@ defmodule MuroPlug.H2.Connection do
   defp new_stream(c, sid),
     do: %Strm{id: sid, send_win: c.peer_init_window, recv_win: c.cfg.initial_window_size}
 
-  defp put_stream(c, %Strm{id: id} = s), do: %{c | streams: Map.put(c.streams, id, s)}
+  defp put_new_stream(c, %Strm{id: id, st: new_st} = s) do
+    active_streams = if active_state?(new_st), do: c.active_streams + 1, else: c.active_streams
+
+    closed_sids =
+      if new_st == :ssClosed and s.job == nil and s.hdr == [] and not s.block_drop,
+        do: [id | c.closed_sids],
+        else: c.closed_sids
+
+    %{
+      c
+      | streams: Map.put(c.streams, id, s),
+        active_streams: active_streams,
+        closed_sids: closed_sids
+    }
+  end
+
+  defp put_stream(c, %Strm{id: id, st: new_st} = s) do
+    old_active =
+      case Map.get(c.streams, id) do
+        %Strm{st: old_st} -> active_state?(old_st)
+        nil -> false
+      end
+
+    new_active = active_state?(new_st)
+
+    active_streams =
+      case {old_active, new_active} do
+        {false, true} -> c.active_streams + 1
+        {true, false} -> c.active_streams - 1
+        _ -> c.active_streams
+      end
+
+    closed_sids =
+      if new_st == :ssClosed and s.job == nil and s.hdr == [] and not s.block_drop,
+        do: [id | c.closed_sids],
+        else: c.closed_sids
+
+    %{
+      c
+      | streams: Map.put(c.streams, id, s),
+        active_streams: active_streams,
+        closed_sids: closed_sids
+    }
+  end
+
+  defp finish_or_put_stream(
+         %__MODULE__{expect: 0} = c,
+         %Strm{id: id, st: :ssClosed, job: nil, hdr: [], block_drop: false}
+       ) do
+    delete_stream(c, id)
+  end
+
+  defp finish_or_put_stream(c, s), do: put_stream(c, s)
+
+  defp delete_stream(c, sid) do
+    case Map.pop(c.streams, sid) do
+      {nil, _} ->
+        c
+
+      {%Strm{st: st}, streams} ->
+        active_streams = if active_state?(st), do: c.active_streams - 1, else: c.active_streams
+        %{c | streams: streams, active_streams: active_streams}
+    end
+  end
+
+  defp active_state?(:ssOpen), do: true
+  defp active_state?(:ssHalfClosedLocal), do: true
+  defp active_state?(:ssHalfClosedRemote), do: true
+  defp active_state?(:ssReservedLocal), do: true
+  defp active_state?(:ssReservedRemote), do: true
+  defp active_state?(_), do: false
 
   defp put_stream_update(c, sid, fun) do
     case Map.get(c.streams, sid) do
@@ -1155,18 +1553,6 @@ defmodule MuroPlug.H2.Connection do
   end
 
   defp fetch(c, sid), do: Map.get(c.streams, sid)
-
-  defp active_count(c) do
-    Enum.count(c.streams, fn {_, s} ->
-      s.st in [
-        :ssOpen,
-        :ssHalfClosedLocal,
-        :ssHalfClosedRemote,
-        :ssReservedLocal,
-        :ssReservedRemote
-      ]
-    end)
-  end
 
   # A stream that is not in the table is idle above the highest id seen
   # and closed at or below it (RFC 9113 5.1.1).
@@ -1258,20 +1644,26 @@ defmodule MuroPlug.H2.Connection do
 
   defp emit_rst(c, sid, code), do: put_frame(c, @rst_stream, 0, sid, <<code::32>>)
 
-  # Drop a finished stream. Its id stays closed through `last_sid`. An
+  # Drop finished streams. Their ids stay closed through `last_sid`. An
   # open header block keeps every slot: its fields must still reach the
   # HPACK table.
   defp release_done(%__MODULE__{expect: expect} = c) when expect != 0, do: c
+  defp release_done(%__MODULE__{closed_sids: []} = c), do: c
 
-  defp release_done(c) do
+  defp release_done(%__MODULE__{closed_sids: sids} = c) do
+    %{c | streams: release_sids(sids, c.streams), closed_sids: []}
+  end
+
+  defp release_sids([], streams), do: streams
+
+  defp release_sids([sid | rest], streams) do
     streams =
-      Enum.reduce(c.streams, c.streams, fn {sid, s}, acc ->
-        if s.st == :ssClosed and s.job == nil and s.hdr == [] and not s.block_drop,
-          do: Map.delete(acc, sid),
-          else: acc
-      end)
+      case Map.get(streams, sid) do
+        %Strm{st: :ssClosed, job: nil, hdr: [], block_drop: false} -> Map.delete(streams, sid)
+        _ -> streams
+      end
 
-    %{c | streams: streams}
+    release_sids(rest, streams)
   end
 
   defp maybe_close(%__MODULE__{peer_goaway: true, streams: streams, closing: false} = c)
@@ -1304,17 +1696,17 @@ defmodule MuroPlug.H2.Connection do
   defp reject(c, s, status) do
     c = event(c, {:rejected, s.id, status})
 
-    block =
-      Headers.encode([
-        {":status", Integer.to_string(status)},
-        {"content-length", "0"},
-        {"date", MuroPlug.HTTP.date()}
-      ])
-
     case send_event(s, :evSendHeadersEnd) do
       {:ok, st} ->
+        fields = [
+          {":status", Integer.to_string(status)},
+          {"content-length", "0"},
+          {"date", MuroPlug.HTTP.date()}
+        ]
+
+        {enc, block} = Headers.encode_with_table(c.enc, fields)
         s = %{s | st: st, end_sent: true}
-        c = c |> put_stream(s) |> put_block(s.id, block, true)
+        c = %{c | enc: enc} |> put_stream(s) |> put_block(s.id, block, true)
         if s.end_recv, do: c, else: stream_rst(c, s, @no_error)
 
       :error ->
@@ -1323,12 +1715,21 @@ defmodule MuroPlug.H2.Connection do
   end
 
   defp event(c, ev), do: %{c | events: [ev | c.events]}
+  defp reply(c, nil, _result), do: c
   defp reply(c, from, result), do: event(c, {:reply, from, result})
 
   defp frame(type, flags, sid, payload),
     do: frame(type, flags, sid, payload, IO.iodata_length(payload))
 
   # The nine octets of the header are the book's `encOctet`, in order.
+  defp frame(type, flags, sid, payload, len) when is_binary(payload) and len <= 256 do
+    <<Frame.encOctet(len, type, flags, sid, 0), Frame.encOctet(len, type, flags, sid, 1),
+      Frame.encOctet(len, type, flags, sid, 2), Frame.encOctet(len, type, flags, sid, 3),
+      Frame.encOctet(len, type, flags, sid, 4), Frame.encOctet(len, type, flags, sid, 5),
+      Frame.encOctet(len, type, flags, sid, 6), Frame.encOctet(len, type, flags, sid, 7),
+      Frame.encOctet(len, type, flags, sid, 8), payload::binary>>
+  end
+
   defp frame(type, flags, sid, payload, len) do
     hdr =
       <<Frame.encOctet(len, type, flags, sid, 0), Frame.encOctet(len, type, flags, sid, 1),

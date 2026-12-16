@@ -29,7 +29,7 @@ defmodule MuroPlug.H2.Adapter do
 
   @behaviour Plug.Conn.Adapter
 
-  alias MuroPlug.H2.{Headers, Sem}
+  alias MuroPlug.H2.Sem
   alias MuroPlug.{HTTP, Telemetry}
   alias ThousandIsland.Socket
 
@@ -43,7 +43,9 @@ defmodule MuroPlug.H2.Adapter do
     head: false,
     body: :done,
     buffered: <<>>,
-    ended: false
+    ended: false,
+    date_sec: nil,
+    date: nil
   ]
 
   @type t :: %__MODULE__{}
@@ -51,7 +53,7 @@ defmodule MuroPlug.H2.Adapter do
   @sent_key {__MODULE__, :sent}
   @body_error_key {__MODULE__, :body_error}
   @file_slice 65_536
-  @forbidden ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]
+  @async_limit 16_384
 
   @doc false
   # True once this stream's process has begun a response.
@@ -67,15 +69,27 @@ defmodule MuroPlug.H2.Adapter do
 
   @impl true
   def send_resp(%__MODULE__{} = p, status, headers, body) do
-    size = IO.iodata_length(body)
+    size = if is_binary(body), do: byte_size(body), else: IO.iodata_length(body)
     bodyless = bodyless?(status)
-    length = if status in 100..199 or status in [204, 304], do: [], else: [content_length(size)]
+    cl = if bodyless, do: nil, else: size
 
-    case block(status, headers, length) do
-      {:ok, block} ->
+    case block(p, status, headers, cl) do
+      {:ok, fields} ->
         end_stream = bodyless or p.head or size == 0
         data = if end_stream, do: nil, else: {body, true}
-        deliver(p, {:headers, block, end_stream}, data)
+
+        if size <= @async_limit do
+          Process.put(@sent_key, true)
+
+          send(
+            p.session,
+            {:muro_h2, :send_async, p.sid, {:headers_fields, fields, end_stream}, data}
+          )
+
+          {:ok, nil, %{p | ended: true}}
+        else
+          deliver(p, {:headers_fields, fields, end_stream}, data)
+        end
 
       {:error, fault} ->
         refuse(p, fault)
@@ -95,14 +109,14 @@ defmodule MuroPlug.H2.Adapter do
     # Match send_resp/4: 1xx/204/304 omit content-length; HEAD and
     # ordinary statuses keep the length of the file (and send no body
     # for HEAD or a zero-length file).
-    extra = if bodyless, do: [], else: [content_length(length)]
+    cl = if bodyless, do: nil, else: length
 
-    case block(status, headers, extra) do
-      {:ok, block} when bodyless or length == 0 or p.head ->
-        deliver(p, {:headers, block, true}, nil)
+    case block(p, status, headers, cl) do
+      {:ok, fields} when bodyless or length == 0 or p.head ->
+        deliver(p, {:headers_fields, fields, true}, nil)
 
-      {:ok, block} ->
-        file_response(p, block, path, offset, length)
+      {:ok, fields} ->
+        file_response(p, fields, path, offset, length)
 
       {:error, fault} ->
         refuse(p, fault)
@@ -111,10 +125,10 @@ defmodule MuroPlug.H2.Adapter do
 
   @impl true
   def send_chunked(%__MODULE__{} = p, status, headers) do
-    case block(status, headers, []) do
-      {:ok, block} ->
+    case block(p, status, headers, nil) do
+      {:ok, fields} ->
         end_stream = bodyless?(status) or p.head
-        deliver(p, {:headers, block, end_stream}, nil)
+        deliver(p, {:headers_fields, fields, end_stream}, nil)
 
       {:error, fault} ->
         refuse(p, fault)
@@ -143,8 +157,8 @@ defmodule MuroPlug.H2.Adapter do
 
   @impl true
   def inform(%__MODULE__{} = p, status, headers) when status in 100..199 do
-    case block(status, headers, []) do
-      {:ok, block} -> call(p, {:inform, block}, nil)
+    case block(p, status, headers, nil) do
+      {:ok, fields} -> call(p, {:inform_fields, fields}, nil)
       {:error, _fault} -> {:error, :invalid_header}
     end
   end
@@ -177,13 +191,13 @@ defmodule MuroPlug.H2.Adapter do
     end
   end
 
-  defp send_slices(p, io, block, offset, length) do
+  defp send_slices(p, io, fields, offset, length) do
     case slice(io, offset, length) do
       {:ok, data} ->
         last = byte_size(data) == length
         Process.put(@sent_key, true)
 
-        case call(p, {:headers, block, false}, {data, last}) do
+        case call(p, {:headers_fields, fields, false}, {data, last}) do
           :ok when last ->
             Telemetry.add_resp(byte_size(data))
             {:ok, nil, %{p | ended: true}}
@@ -259,6 +273,7 @@ defmodule MuroPlug.H2.Adapter do
   defp count_written(_data), do: :ok
 
   defp ended?({:headers, _, true}, _data), do: true
+  defp ended?({:headers_fields, _, true}, _data), do: true
   defp ended?(_headers, {_, true}), do: true
   defp ended?(_headers, _data), do: false
 
@@ -267,49 +282,105 @@ defmodule MuroPlug.H2.Adapter do
   defp refuse(p, fault) do
     require Logger
     Logger.error("MuroPlug: response header refused by the HTTP/2 book (fault #{fault})")
-    {:ok, block} = block(500, [], [content_length(0)])
-    deliver(p, {:headers, block, true}, nil)
+    {:ok, fields} = block(p, 500, [], 0)
+    deliver(p, {:headers_fields, fields, true}, nil)
   end
-
-  defp content_length(n), do: {"content-length", Integer.to_string(n)}
 
   defp bodyless?(status), do: status in 100..199 or status in [204, 304]
 
   ## The header block
 
   # Judge `:status`, the Plug's headers, and the host's with the h2sem
-  # book (response mode), and encode them.
-  defp block(status, headers, extra) do
-    fields =
-      [{":status", Integer.to_string(status)}] ++
-        clean(headers) ++ extra ++ date(headers)
+  # book (response mode). The connection encodes the validated fields
+  # through its per-connection HPACK dynamic table.
+  defp block(p, status, headers, cl) do
+    status_str = status_string(status)
+    hs = Sem.fieldStep(:mResponse, Sem.hsInit(), ":status", status_str)
+    fields = [{":status", status_str}]
+    {hs, fields, has_date} = step_headers(headers, hs, fields, false)
 
-    hs =
-      Enum.reduce(fields, Sem.hsInit(), fn {n, v}, hs -> Sem.fieldStep(:mResponse, hs, n, v) end)
+    {hs, fields} =
+      if cl != nil do
+        cl_str = Integer.to_string(cl)
+
+        {Sem.fieldStep(:mResponse, hs, "content-length", cl_str),
+         [{"content-length", cl_str} | fields]}
+      else
+        {hs, fields}
+      end
+
+    {hs, fields} =
+      if has_date do
+        {hs, fields}
+      else
+        d = current_date(p)
+        {Sem.fieldStep(:mResponse, hs, "date", d), [{"date", d} | fields]}
+      end
 
     hs = Sem.blockEnd(:mResponse, hs)
 
     case Sem.hsFault(hs) do
-      0 -> {:ok, Headers.encode(fields)}
+      0 -> {:ok, :lists.reverse(fields)}
       fault -> {:error, fault}
     end
   end
 
-  defp clean(headers) do
-    for {name, value} <- headers,
-        name = downcase(name),
-        name not in @forbidden and name != "content-length",
-        do: {name, to_string(value)}
+  defp step_headers([], hs, fields, has_date), do: {hs, fields, has_date}
+
+  defp step_headers([{name, value} | rest], hs, fields, has_date) do
+    name = downcase(name)
+
+    if forbidden?(name) do
+      step_headers(rest, hs, fields, has_date)
+    else
+      val = if is_binary(value), do: value, else: to_string(value)
+      hs = Sem.fieldStep(:mResponse, hs, name, val)
+      step_headers(rest, hs, [{name, val} | fields], has_date or name == "date")
+    end
   end
 
-  defp date(headers) do
-    if Enum.any?(headers, fn {n, _} -> downcase(n) == "date" end),
-      do: [],
-      else: [{"date", HTTP.date()}]
+  defp forbidden?("connection"), do: true
+  defp forbidden?("keep-alive"), do: true
+  defp forbidden?("proxy-connection"), do: true
+  defp forbidden?("transfer-encoding"), do: true
+  defp forbidden?("upgrade"), do: true
+  defp forbidden?("content-length"), do: true
+  defp forbidden?(_), do: false
+
+  defp current_date(%__MODULE__{date_sec: sec, date: d}) when is_integer(sec) do
+    if System.os_time(:second) == sec, do: d, else: HTTP.date()
   end
 
-  # `String.downcase/1`, without its Unicode walk for a name that is
-  # already lowercase ASCII (what Plug writes).
+  defp current_date(_), do: HTTP.date()
+
+  defp status_string(200), do: "200"
+  defp status_string(201), do: "201"
+  defp status_string(204), do: "204"
+  defp status_string(301), do: "301"
+  defp status_string(302), do: "302"
+  defp status_string(304), do: "304"
+  defp status_string(400), do: "400"
+  defp status_string(401), do: "401"
+  defp status_string(403), do: "403"
+  defp status_string(404), do: "404"
+  defp status_string(413), do: "413"
+  defp status_string(422), do: "422"
+  defp status_string(500), do: "500"
+  defp status_string(n), do: Integer.to_string(n)
+
+  # Fast-path common lowercase header names, then `lower_ascii?/1` to
+  # avoid `String.downcase/1`'s Unicode walk for lowercase ASCII.
+  defp downcase("content-type" = n), do: n
+  defp downcase("cache-control" = n), do: n
+  defp downcase("vary" = n), do: n
+  defp downcase("date" = n), do: n
+  defp downcase("set-cookie" = n), do: n
+  defp downcase("location" = n), do: n
+  defp downcase("etag" = n), do: n
+  defp downcase("content-length" = n), do: n
+  defp downcase("content-encoding" = n), do: n
+  defp downcase("x-request-id" = n), do: n
+
   defp downcase(name) when is_binary(name) do
     if lower_ascii?(name), do: name, else: String.downcase(name)
   end

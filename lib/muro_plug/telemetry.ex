@@ -182,7 +182,16 @@ defmodule MuroPlug.Telemetry do
   @doc false
   @spec start_span(atom(), :telemetry.event_measurements(), :telemetry.event_metadata()) :: t()
   def start_span(name, measurements \\ %{}, metadata \\ %{}) when is_atom(name) do
-    measurements = Map.put_new_lazy(measurements, :monotonic_time, &System.monotonic_time/0)
+    {start_time, measurements} =
+      case measurements do
+        %{monotonic_time: t} ->
+          {t, measurements}
+
+        _ ->
+          t = System.monotonic_time()
+          {t, Map.put(measurements, :monotonic_time, t)}
+      end
+
     context = make_ref()
     metadata = Map.put(metadata, :telemetry_span_context, context)
 
@@ -197,7 +206,7 @@ defmodule MuroPlug.Telemetry do
     %__MODULE__{
       name: name,
       context: context,
-      start_time: measurements.monotonic_time,
+      start_time: start_time,
       metadata: metadata
     }
   end

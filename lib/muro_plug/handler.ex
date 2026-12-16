@@ -140,10 +140,7 @@ defmodule MuroPlug.Handler do
       sock: sock
     }
 
-    case Session.start(socket, opts, data) do
-      {:close, session} -> {:close, session}
-      {:continue, session} -> {:continue, session, {:persistent, :infinity}}
-    end
+    Session.serve(socket, opts, data)
   end
 
   @impl ThousandIsland.Handler
