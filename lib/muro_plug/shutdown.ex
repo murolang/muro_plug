@@ -27,31 +27,48 @@ defmodule MuroPlug.Shutdown do
   """
   @spec pending?() :: boolean()
   def pending? do
-    case Process.get(@pin) do
+    case :erlang.get(@pin) do
+      :undefined -> mailbox_pending?()
       fun when is_function(fun, 0) -> fun.()
       _ -> mailbox_pending?()
     end
   end
 
   defp mailbox_pending? do
-    case Process.info(self(), :message_queue_len) do
-      {:message_queue_len, n} when is_integer(n) and n > 0 -> parent_shutdown?()
+    case :erlang.process_info(self(), :message_queue_len) do
+      {:message_queue_len, 0} -> false
+      {:message_queue_len, _} -> parent_shutdown?()
       _ -> false
     end
   end
 
   defp parent_shutdown? do
-    ancestors = List.wrap(Process.get(:"$ancestors"))
-
-    case Process.info(self(), :messages) do
-      {:messages, messages} ->
-        Enum.any?(messages, fn
-          {:EXIT, from, :shutdown} -> from in ancestors
+    case :erlang.get(:"$ancestors") do
+      [parent | _] = ancestors ->
+        case :erlang.process_info(self(), :messages) do
+          {:messages, messages} -> has_shutdown?(messages, parent, ancestors)
           _ -> false
-        end)
+        end
+
+      ancestor when is_pid(ancestor) ->
+        case :erlang.process_info(self(), :messages) do
+          {:messages, messages} -> has_shutdown?(messages, ancestor, [ancestor])
+          _ -> false
+        end
 
       _ ->
         false
     end
   end
+
+  defp has_shutdown?([{:EXIT, parent, :shutdown} | _], parent, _ancestors), do: true
+
+  defp has_shutdown?([{:EXIT, from, :shutdown} | rest], parent, ancestors) do
+    if :lists.member(from, ancestors), do: true, else: has_shutdown?(rest, parent, ancestors)
+  end
+
+  defp has_shutdown?([_ | rest], parent, ancestors),
+    do: has_shutdown?(rest, parent, ancestors)
+
+  defp has_shutdown?([], _parent, _ancestors), do: false
 end

@@ -109,7 +109,21 @@ defmodule Mix.Tasks.Compile.MuroInline do
     scanI: 1,
     scanLS: 1,
     scanMark: 1,
-    scanWh: 1
+    scanWh: 1,
+    endKnown: 2,
+    dropCR: 1,
+    isMark: 1,
+    hoByte: 2,
+    hoRegByte: 2,
+    hoSubNc: 1,
+    hoSub: 1,
+    hoRegC: 1,
+    hoUnres: 1
+  ]
+
+  @step_private_inline [
+    muro_btil: 2,
+    muro_baft: 2
   ]
 
   # The compiler's inliner on the whole module. Raising `inline_size`
@@ -120,8 +134,16 @@ defmodule Mix.Tasks.Compile.MuroInline do
   # calls per request.
   @h2_inline [:inline, {:inline_size, 250}, {:inline_effort, 4000}, {:inline_unroll, 3}]
 
+  @step_opts [
+    {:inline, @step_inline ++ @step_private_inline},
+    :inline,
+    {:inline_size, 400},
+    {:inline_effort, 8000},
+    {:inline_unroll, 4}
+  ]
+
   @books [
-    {MuroPlug.Step, "lib/muro_plug/step.ex", [{:inline, @step_inline} | @h2_inline]},
+    {MuroPlug.Step, "lib/muro_plug/step.ex", @step_opts},
     {MuroPlug.H2.Frame, "lib/muro_plug/h2/frame.ex", [{:inline, [octetWord: 5]} | @h2_inline]},
     {MuroPlug.H2.Hpack, "lib/muro_plug/h2/hpack.ex", [{:inline, [prefixMax: 1]} | @h2_inline]},
     {MuroPlug.H2.Sem, "lib/muro_plug/h2/sem.ex", @h2_inline},
