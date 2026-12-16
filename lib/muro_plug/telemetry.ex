@@ -188,7 +188,7 @@ defmodule MuroPlug.Telemetry do
           {t, measurements}
 
         _ ->
-          t = System.monotonic_time()
+          t = :erlang.monotonic_time()
           {t, Map.put(measurements, :monotonic_time, t)}
       end
 
@@ -200,7 +200,7 @@ defmodule MuroPlug.Telemetry do
     # start_span and emit_end run in the same process at every call site:
     # the HTTP/1.1 handler, the HTTP/2 session (the worker only reports
     # the ending), and the WebSocket connection after the upgrade.
-    Process.put({__MODULE__, :open, context}, true)
+    :erlang.put({__MODULE__, :open, context}, true)
     :telemetry.execute([:muro_plug, name, :start], measurements, metadata)
 
     %__MODULE__{
@@ -212,9 +212,50 @@ defmodule MuroPlug.Telemetry do
   end
 
   @doc false
+  @spec start_request_span(integer(), :telemetry.event_metadata(), Plug.Conn.t()) :: t()
+  def start_request_span(start_time, base_meta, conn) do
+    context = make_ref()
+    metadata = %{base_meta | conn: conn, telemetry_span_context: context}
+    :erlang.put({__MODULE__, :open, context}, true)
+    :telemetry.execute([:muro_plug, :request, :start], %{monotonic_time: start_time}, metadata)
+
+    %__MODULE__{
+      name: :request,
+      context: context,
+      start_time: start_time,
+      metadata: metadata
+    }
+  end
+
+  @doc false
+  @spec stop_request_span(t(), Plug.Conn.t(), non_neg_integer(), non_neg_integer()) :: integer()
+  def stop_request_span(%__MODULE__{} = span, resp_conn, req_bytes, resp_bytes) do
+    now = :erlang.monotonic_time()
+
+    if :erlang.erase({__MODULE__, :open, span.context}) != :undefined do
+      measurements = %{
+        monotonic_time: now,
+        duration: now - span.start_time,
+        req_body_bytes: req_bytes,
+        resp_body_bytes: resp_bytes
+      }
+
+      metadata =
+        case resp_conn.status do
+          nil -> %{span.metadata | conn: resp_conn}
+          status -> span.metadata |> Map.put(:conn, resp_conn) |> Map.put(:status, status)
+        end
+
+      :telemetry.execute([:muro_plug, :request, :stop], measurements, metadata)
+    end
+
+    now
+  end
+
+  @doc false
   @spec stop_span(t(), :telemetry.event_measurements(), :telemetry.event_metadata()) :: :ok
   def stop_span(%__MODULE__{} = span, measurements \\ %{}, metadata \\ %{}) do
-    now = System.monotonic_time()
+    now = :erlang.monotonic_time()
 
     measurements =
       measurements
@@ -241,7 +282,7 @@ defmodule MuroPlug.Telemetry do
         metadata \\ %{},
         measurements \\ %{}
       ) do
-    now = System.monotonic_time()
+    now = :erlang.monotonic_time()
 
     metadata =
       span.metadata
@@ -268,15 +309,15 @@ defmodule MuroPlug.Telemetry do
   @doc false
   @spec reset_bytes() :: :ok
   def reset_bytes do
-    Process.put({__MODULE__, :req}, 0)
-    Process.put({__MODULE__, :resp}, 0)
+    :erlang.put({__MODULE__, :req}, 0)
+    :erlang.put({__MODULE__, :resp}, 0)
     :ok
   end
 
   @doc false
   @spec add_req(non_neg_integer()) :: :ok
   def add_req(n) when is_integer(n) and n > 0 do
-    Process.put({__MODULE__, :req}, req_bytes() + n)
+    :erlang.put({__MODULE__, :req}, req_bytes() + n)
     :ok
   end
 
@@ -285,7 +326,7 @@ defmodule MuroPlug.Telemetry do
   @doc false
   @spec add_resp(non_neg_integer()) :: :ok
   def add_resp(n) when is_integer(n) and n > 0 do
-    Process.put({__MODULE__, :resp}, resp_bytes() + n)
+    :erlang.put({__MODULE__, :resp}, resp_bytes() + n)
     :ok
   end
 
@@ -293,11 +334,21 @@ defmodule MuroPlug.Telemetry do
 
   @doc false
   @spec req_bytes() :: non_neg_integer()
-  def req_bytes, do: Process.get({__MODULE__, :req}, 0)
+  def req_bytes do
+    case :erlang.get({__MODULE__, :req}) do
+      :undefined -> 0
+      n -> n
+    end
+  end
 
   @doc false
   @spec resp_bytes() :: non_neg_integer()
-  def resp_bytes, do: Process.get({__MODULE__, :resp}, 0)
+  def resp_bytes do
+    case :erlang.get({__MODULE__, :resp}) do
+      :undefined -> 0
+      n -> n
+    end
+  end
 
   @doc false
   # Frame counters for a WebSocket `:stop`. Every key is present.
@@ -329,7 +380,7 @@ defmodule MuroPlug.Telemetry do
   # `true` when this process still had the span open. A second end, or an
   # end for a span this process did not open, finds nothing and is ignored.
   defp emit_end(%__MODULE__{} = span, event, measurements, metadata) do
-    if Process.delete({__MODULE__, :open, span.context}) do
+    if :erlang.erase({__MODULE__, :open, span.context}) != :undefined do
       :telemetry.execute([:muro_plug, span.name, event], measurements, metadata)
     end
 

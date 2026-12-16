@@ -31,6 +31,32 @@
     `MuroPlug.H2.Frame.octetWord/5` and `MuroPlug.H2.Hpack.prefixMax/1`
     so hot book helpers fold into their callers without modifying any
     emitted book module.
+* Cut per-request HTTP/1.1 socket re-arming, GC pressure, and host
+  overhead over plain TCP and TLS while keeping every protocol decision
+  in `MuroPlug.Step` and keeping telemetry spans, shutdown behavior, and
+  the public API unchanged:
+  * Run HTTP/1.1 connections in a dedicated receive loop inside
+    `MuroPlug.Handler` using `{active, 100}` socket reads, a lazy idle
+    timer, `:sys` callback support, and a per-connection `min_heap_size`
+    floor (reset on WebSocket upgrade), switching back to passive mode
+    and draining queued packets before streamed request bodies or
+    WebSocket upgrades.
+  * Drive `MuroPlug.Step` through its raw state and output tuples
+    directly in `MuroPlug.Handler` and `MuroPlug.Adapter` without
+    building intermediate wrapper maps, separate immutable per-connection
+    context from mutable request state, cache parsed `Host` values across
+    keep-alive requests, and skip redundant shutdown mailbox inspections.
+  * Parse book-validated HTTP/1.x request heads in one pass in
+    `MuroPlug.HTTP.parse_head/1` (delegating absolute-form targets to
+    `MuroPlug.Step`), pre-bake standard HTTP/1.0 and HTTP/1.1 status
+    lines at compile time, cache the formatted `date:` header line per
+    second, and build small HTTP/1.1 responses as a single flat binary
+    in `MuroPlug.Adapter`.
+  * Pre-shape request span metadata in `MuroPlug.Telemetry` and avoid
+    process-dictionary byte counter updates on non-streamed requests.
+  * Expand `MuroPlug.Step` inlining in `Mix.Tasks.Compile.MuroInline`
+    (adding hot host/header helpers and raising the step's inliner
+    budget and unroll limit) without modifying any emitted book module.
 
 ## 0.3.0 - 2026-12-15
 

@@ -24,7 +24,7 @@ defmodule MuroPlug.Adapter do
 
   @behaviour Plug.Conn.Adapter
 
-  alias MuroPlug.{Book, Chunked, HTTP, Shutdown, Telemetry}
+  alias MuroPlug.{Chunked, HTTP, Shutdown, Step, Telemetry}
   alias ThousandIsland.Socket
 
   defstruct [
@@ -57,35 +57,46 @@ defmodule MuroPlug.Adapter do
   # `{:error, reason}` carries no payload, so the handler reads it here.
   def body_error_key, do: @body_error_key
 
-  defp body_error(e), do: Process.put(@body_error_key, e)
+  defp body_error(e), do: :erlang.put(@body_error_key, e)
 
   defp status_of(:too_large), do: 413
   defp status_of(_bad_chunk), do: 400
 
   ## Responses
 
+  @flat_body_limit 4_096
+
   @impl true
   def send_resp(%__MODULE__{} = p, status, headers, body) do
-    out = hand(p, status, headers, 0)
+    {close?, has_date?, has_conn?} = scan_resp_headers(headers, false, false, false)
+    {:out, _, _, _, _, _, _, _, _, _, _, keep, _, _, _, _} = out = hand(p, status, close?, 0)
     bodyless = bodyless?(status)
-    headers = drop(headers, ["content-length", "transfer-encoding"])
+    size = if is_binary(body), do: byte_size(body), else: :erlang.iolist_size(body)
+    drop_conn? = keep == 1 and has_conn?
 
-    size = IO.iodata_length(body)
+    data =
+      build_resp_data(
+        HTTP.status_line(p.http11, status),
+        bodyless,
+        p.head,
+        size,
+        has_date?,
+        keep == 1,
+        drop_conn?,
+        headers,
+        body
+      )
 
-    length =
-      if bodyless, do: [], else: [{"content-length", Integer.to_string(size)}]
+    :erlang.put(@sent_key, true)
 
-    {headers, extra} = framing(out, headers)
-    head = HTTP.head(version(p), status, headers, length ++ extra)
-    data = if bodyless or p.head, do: head, else: [head, body]
-    {:ok, nil, sent} = write(p, out, data, :done)
+    case Socket.send(p.socket, data) do
+      :ok ->
+        resp_bytes = if bodyless or p.head, do: 0, else: size
+        {:ok, nil, %{p | resp: {:done, out, resp_bytes}}}
 
-    # Body octets count only after the write. A failed write, `HEAD`,
-    # and a bodyless status stay at 0.
-    if not (bodyless or p.head) and match?({:done, _, _}, sent.resp),
-      do: Telemetry.add_resp(size)
-
-    {:ok, nil, sent}
+      {:error, _} ->
+        {:ok, nil, %{p | resp: {:failed, out}}}
+    end
   end
 
   @impl true
@@ -97,66 +108,91 @@ defmodule MuroPlug.Adapter do
         n when is_integer(n) -> n
       end
 
-    out = hand(p, status, headers, 1)
-    headers = drop(headers, ["content-length", "transfer-encoding"])
-    {headers, extra} = framing(out, headers)
+    {close?, has_date?, has_conn?} = scan_resp_headers(headers, false, false, false)
+    {:out, _, _, _, _, _, _, _, _, _, _, keep, _, _, _, _} = out = hand(p, status, close?, 1)
 
     head =
-      HTTP.head(version(p), status, headers, [
-        {"content-length", Integer.to_string(length)} | extra
-      ])
+      build_resp_data(
+        HTTP.status_line(p.http11, status),
+        false,
+        true,
+        length,
+        has_date?,
+        keep == 1,
+        keep == 1 and has_conn?,
+        headers,
+        <<>>
+      )
 
-    {:ok, nil, p} = write(p, out, head, :done)
+    :erlang.put(@sent_key, true)
 
-    case p.resp do
-      {:done, out, n} when length > 0 ->
+    case Socket.send(p.socket, head) do
+      :ok when length > 0 ->
         if p.head or bodyless?(status) do
-          {:ok, nil, p}
+          {:ok, nil, %{p | resp: {:done, out, 0}}}
         else
           case Socket.sendfile(p.socket, path, offset, length) do
             {:ok, _} ->
-              Telemetry.add_resp(length)
-              {:ok, nil, %{p | resp: {:done, out, n + length}}}
+              {:ok, nil, %{p | resp: {:done, out, length}}}
 
             {:error, _} ->
               {:ok, nil, %{p | resp: {:failed, out}}}
           end
         end
 
+      :ok ->
+        {:ok, nil, %{p | resp: {:done, out, 0}}}
+
       # A header write that failed stays failed: the handler feeds the
       # book a write failure and closes. Nothing more is sent.
-      _ ->
-        {:ok, nil, p}
+      {:error, _} ->
+        {:ok, nil, %{p | resp: {:failed, out}}}
     end
   end
 
   @impl true
   def send_chunked(%__MODULE__{} = p, status, headers) do
-    out = hand(p, status, headers, 2)
-    headers = drop(headers, ["content-length", "transfer-encoding"])
-    te = if out.span == 4, do: [{"transfer-encoding", "chunked"}], else: []
-    {headers, extra} = framing(out, headers)
-    write(p, out, HTTP.head(version(p), status, headers, te ++ extra), :chunked)
+    {close?, has_date?, has_conn?} = scan_resp_headers(headers, false, false, false)
+    {:out, _, _, _, _, _, _, span, _, _, _, keep, _, _, _, _} = out = hand(p, status, close?, 2)
+    drop_conn? = keep == 1 and has_conn?
+
+    prefix =
+      IO.iodata_to_binary([
+        HTTP.status_line(p.http11, status),
+        if(span == 4, do: "transfer-encoding: chunked\r\n", else: <<>>),
+        if(has_date?, do: <<>>, else: HTTP.date_line()),
+        if(keep == 1, do: "connection: close\r\n", else: <<>>)
+      ])
+
+    head = append_headers_bin(headers, drop_conn?, prefix) <> "\r\n"
+
+    :erlang.put(@sent_key, true)
+
+    case Socket.send(p.socket, head) do
+      :ok -> {:ok, nil, %{p | resp: {:chunked, out, 0}}}
+      {:error, _} -> {:ok, nil, %{p | resp: {:failed, out}}}
+    end
   end
 
   @impl true
-  def chunk(%__MODULE__{resp: {:chunked, out, n}} = p, body) do
-    size = IO.iodata_length(body)
+  def chunk(%__MODULE__{resp: {:chunked, out, resp_bytes}} = p, body) do
+    size = if is_binary(body), do: byte_size(body), else: :erlang.iolist_size(body)
 
     cond do
       size == 0 or p.head ->
         {:ok, nil, p}
 
       true ->
+        {:out, _, _, _, _, _, _, span, _, _, _, _, _, _, _, _} = out
+
         data =
-          if out.span == 4,
-            do: [Integer.to_string(size, 16), "\r\n", body, "\r\n"],
+          if span == 4,
+            do: [:erlang.integer_to_binary(size, 16), "\r\n", body, "\r\n"],
             else: body
 
         case Socket.send(p.socket, data) do
           :ok ->
-            Telemetry.add_resp(size)
-            {:ok, nil, %{p | resp: {:chunked, out, n + IO.iodata_length(data)}}}
+            {:ok, nil, %{p | resp: {:chunked, out, resp_bytes + size}}}
 
           {:error, reason} ->
             {:error, reason}
@@ -335,48 +371,233 @@ defmodule MuroPlug.Adapter do
   def unread_body?(p), do: body_open?(p)
 
   # Ask the book how to frame this response.
-  defp hand(p, status, headers, pull) do
-    Book.hand(p.req,
-      close: close_header?(headers) or body_open?(p) or Shutdown.pending?(),
-      bad: status >= 400 and status <= 599,
-      owe: true,
-      refused: false,
-      pull: pull,
-      http11: p.http11,
-      head: p.head,
-      fit: true
+  defp hand(
+         %__MODULE__{req: {:out, _, _, _, _, _, _, _, _, _, _, keep, hend, te, saw_cl, cl}} = p,
+         status,
+         close?,
+         pull
+       ) do
+    close = if close? or body_open?(p) or Shutdown.pending?(), do: 1, else: 0
+    bad = if status >= 400 and status <= 599, do: 1, else: 0
+    http11 = if p.http11, do: 1, else: 0
+    head = if p.head, do: 1, else: 0
+    Step.hand(keep, close, bad, 1, 0, pull, http11, head, 1, hend, te, saw_cl, cl)
+  end
+
+  defp hand(%__MODULE__{req: %{} = req} = p, status, close?, pull) do
+    close = if close? or body_open?(p) or Shutdown.pending?(), do: 1, else: 0
+    bad = if status >= 400 and status <= 599, do: 1, else: 0
+    http11 = if p.http11, do: 1, else: 0
+    head = if p.head, do: 1, else: 0
+
+    Step.hand(
+      req.keep,
+      close,
+      bad,
+      1,
+      0,
+      pull,
+      http11,
+      head,
+      1,
+      req.hend,
+      req.te,
+      req.saw_cl,
+      req.cl
     )
   end
 
-  defp write(p, out, data, kind) do
-    Process.put(@sent_key, true)
+  defp scan_resp_headers([{k, v} | rest], close?, has_date?, has_conn?) do
+    case k do
+      "date" ->
+        scan_resp_headers(rest, close?, true, has_conn?)
 
-    case Socket.send(p.socket, data) do
-      :ok -> {:ok, nil, %{p | resp: {kind, out, IO.iodata_length(data)}}}
-      {:error, _} -> {:ok, nil, %{p | resp: {:failed, out}}}
+      "connection" ->
+        scan_resp_headers(rest, close? or close_value?(v), has_date?, true)
+
+      _ when byte_size(k) == 10 ->
+        if String.downcase(k, :ascii) == "connection",
+          do: scan_resp_headers(rest, close? or close_value?(v), has_date?, true),
+          else: scan_resp_headers(rest, close?, has_date?, has_conn?)
+
+      _ ->
+        scan_resp_headers(rest, close?, has_date?, has_conn?)
     end
   end
 
-  # Host headers for the book's verdict. keep 1 closes the socket, so
-  # any Plug-supplied Connection header is replaced by `close`.
-  defp framing(out, headers) do
-    date = if List.keymember?(headers, "date", 0), do: [], else: [{"date", HTTP.date()}]
+  defp scan_resp_headers([], close?, has_date?, has_conn?), do: {close?, has_date?, has_conn?}
 
-    if out.keep == 1 do
-      {Enum.reject(headers, fn {k, _} -> connection_name?(k) end),
-       date ++ [{"connection", "close"}]}
+  # Fast common paths: 200-class status with binary body <= 4 KiB, keep-alive,
+  # host Date header. Single-shot binary construction for 0-3 response headers
+  # avoids intermediate binary allocations and multi-fragment iovecs on TCP/TLS.
+  defp build_resp_data(
+         status_line,
+         false,
+         false,
+         size,
+         false,
+         false,
+         false,
+         [],
+         body
+       )
+       when is_binary(status_line) and is_binary(body) and size <= @flat_body_limit do
+    cl = :erlang.integer_to_binary(size)
+    date_line = HTTP.date_line()
+
+    <<status_line::binary, "content-length: ", cl::binary, "\r\n", date_line::binary, "\r\n",
+      body::binary>>
+  end
+
+  defp build_resp_data(
+         status_line,
+         false,
+         false,
+         size,
+         false,
+         false,
+         false,
+         [{k1, v1}],
+         body
+       )
+       when is_binary(status_line) and is_binary(body) and size <= @flat_body_limit and
+              k1 != "content-length" and k1 != "transfer-encoding" do
+    cl = :erlang.integer_to_binary(size)
+    date_line = HTTP.date_line()
+
+    <<status_line::binary, "content-length: ", cl::binary, "\r\n", date_line::binary, k1::binary,
+      ": ", v1::binary, "\r\n\r\n", body::binary>>
+  end
+
+  defp build_resp_data(
+         status_line,
+         false,
+         false,
+         size,
+         false,
+         false,
+         false,
+         [{k1, v1}, {k2, v2}],
+         body
+       )
+       when is_binary(status_line) and is_binary(body) and size <= @flat_body_limit and
+              k1 != "content-length" and k1 != "transfer-encoding" and
+              k2 != "content-length" and k2 != "transfer-encoding" do
+    cl = :erlang.integer_to_binary(size)
+    date_line = HTTP.date_line()
+
+    <<status_line::binary, "content-length: ", cl::binary, "\r\n", date_line::binary, k1::binary,
+      ": ", v1::binary, "\r\n", k2::binary, ": ", v2::binary, "\r\n\r\n", body::binary>>
+  end
+
+  defp build_resp_data(
+         status_line,
+         false,
+         false,
+         size,
+         false,
+         false,
+         false,
+         [{k1, v1}, {k2, v2}, {k3, v3}],
+         body
+       )
+       when is_binary(status_line) and is_binary(body) and size <= @flat_body_limit and
+              k1 != "content-length" and k1 != "transfer-encoding" and
+              k2 != "content-length" and k2 != "transfer-encoding" and
+              k3 != "content-length" and k3 != "transfer-encoding" do
+    cl = :erlang.integer_to_binary(size)
+    date_line = HTTP.date_line()
+
+    <<status_line::binary, "content-length: ", cl::binary, "\r\n", date_line::binary, k1::binary,
+      ": ", v1::binary, "\r\n", k2::binary, ": ", v2::binary, "\r\n", k3::binary, ": ",
+      v3::binary, "\r\n\r\n", body::binary>>
+  end
+
+  defp build_resp_data(
+         status_line,
+         false,
+         false,
+         size,
+         false,
+         false,
+         false,
+         headers,
+         body
+       )
+       when is_binary(status_line) and is_binary(body) and size <= @flat_body_limit do
+    cl = :erlang.integer_to_binary(size)
+    date_line = HTTP.date_line()
+    prefix = <<status_line::binary, "content-length: ", cl::binary, "\r\n", date_line::binary>>
+    head = append_headers_bin(headers, false, prefix)
+    <<head::binary, "\r\n", body::binary>>
+  end
+
+  defp build_resp_data(
+         status_line,
+         bodyless,
+         head?,
+         size,
+         has_date?,
+         close?,
+         drop_conn?,
+         headers,
+         body
+       ) do
+    status_bin =
+      if is_binary(status_line), do: status_line, else: IO.iodata_to_binary(status_line)
+
+    prefix =
+      if bodyless do
+        status_bin
+      else
+        cl = :erlang.integer_to_binary(size)
+        <<status_bin::binary, "content-length: ", cl::binary, "\r\n">>
+      end
+
+    prefix = if has_date?, do: prefix, else: <<prefix::binary, HTTP.date_line()::binary>>
+    prefix = if close?, do: <<prefix::binary, "connection: close\r\n">>, else: prefix
+    head_bin = append_headers_bin(headers, drop_conn?, prefix)
+
+    cond do
+      bodyless or head? ->
+        <<head_bin::binary, "\r\n">>
+
+      is_binary(body) and size <= @flat_body_limit ->
+        <<head_bin::binary, "\r\n", body::binary>>
+
+      true ->
+        [<<head_bin::binary, "\r\n">>, body]
+    end
+  end
+
+  defp append_headers_bin([{k, v} | rest], false, acc) do
+    case k do
+      "content-length" ->
+        append_headers_bin(rest, false, acc)
+
+      "transfer-encoding" ->
+        append_headers_bin(rest, false, acc)
+
+      _ ->
+        append_headers_bin(rest, false, <<acc::binary, k::binary, ": ", v::binary, "\r\n">>)
+    end
+  end
+
+  defp append_headers_bin([{k, v} | rest], true, acc) do
+    if k in ["content-length", "transfer-encoding"] or connection_name?(k) do
+      append_headers_bin(rest, true, acc)
     else
-      {headers, date}
+      append_headers_bin(rest, true, <<acc::binary, k::binary, ": ", v::binary, "\r\n">>)
     end
   end
 
-  defp version(%__MODULE__{http11: true}), do: :"HTTP/1.1"
-  defp version(%__MODULE__{}), do: :"HTTP/1.0"
+  defp append_headers_bin([], _drop_conn?, acc), do: acc
 
-  defp close_header?(headers) do
-    Enum.any?(headers, fn {k, v} ->
-      connection_name?(k) and v |> String.downcase() |> String.contains?("close")
-    end)
+  defp close_value?("close"), do: true
+  defp close_value?("keep-alive"), do: false
+
+  defp close_value?(v) do
+    :binary.match(String.downcase(v, :ascii), "close") != :nomatch
   end
 
   # Plug writes lowercase names, so the common case is a plain match.
@@ -385,8 +606,6 @@ defmodule MuroPlug.Adapter do
   defp connection_name?(_), do: false
 
   defp bodyless?(status), do: status in 100..199 or status in [204, 304]
-
-  defp drop(headers, names), do: Enum.reject(headers, fn {k, _} -> k in names end)
 
   defp normalize(headers), do: Enum.map(headers, fn {k, v} -> {to_string(k), to_string(v)} end)
 end

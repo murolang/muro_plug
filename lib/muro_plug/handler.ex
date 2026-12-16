@@ -77,6 +77,19 @@ defmodule MuroPlug.Handler do
   alias MuroPlug.WebSocket.Connection
   alias ThousandIsland.Socket
 
+  @active_n 100
+  @h1_min_heap_size 6_765
+  @default_min_heap_size 233
+  @book_header_limit 16_384
+  @book_body_limit 16_384
+
+  # Fact numbers matching step.muro / MuroPlug.Book.
+  @fact_accepted 1
+  @fact_bytes 2
+  @fact_wrote 4
+  @fact_failed 5
+  @fact_now 6
+
   @impl ThousandIsland.Handler
   def handle_connection(socket, opts) do
     peer = peer_data(socket)
@@ -92,30 +105,102 @@ defmodule MuroPlug.Handler do
         body_limit: opts.body_limit
       }
 
-      out = Book.step(Book.read_st(), :accepted, <<>>, cfg)
+      out =
+        Step.stepFact(
+          Step.readSt(),
+          @fact_accepted,
+          <<>>,
+          opts.max_body,
+          0,
+          0,
+          0,
+          0,
+          opts.idle_timeout
+        )
 
-      state = %{
+      scheme_atom =
+        case opts.scheme do
+          "https" -> :https
+          "http" -> :http
+          other -> String.to_atom(other)
+        end
+
+      conn_ctx = Telemetry.connection_context(socket)
+
+      base_meta_11 =
+        if conn_ctx,
+          do: %{
+            plug: opts.plug,
+            http_version: :"HTTP/1.1",
+            connection_telemetry_span_context: conn_ctx,
+            conn: nil,
+            telemetry_span_context: nil
+          },
+          else: %{
+            plug: opts.plug,
+            http_version: :"HTTP/1.1",
+            conn: nil,
+            telemetry_span_context: nil
+          }
+
+      base_meta_10 =
+        if conn_ctx,
+          do: %{
+            plug: opts.plug,
+            http_version: :"HTTP/1.0",
+            connection_telemetry_span_context: conn_ctx,
+            conn: nil,
+            telemetry_span_context: nil
+          },
+          else: %{
+            plug: opts.plug,
+            http_version: :"HTTP/1.0",
+            conn: nil,
+            telemetry_span_context: nil
+          }
+
+      h2c = if opts.http2 != nil and opts.scheme == "http", do: opts, else: nil
+
+      ctx = %{
         plug: opts.plug,
         scheme: opts.scheme,
+        scheme_atom: scheme_atom,
         cfg: cfg,
-        st: Book.take(out),
+        default_limits?:
+          opts.header_limit == @book_header_limit and opts.body_limit == @book_body_limit,
+        peer: peer,
+        sock: sock,
+        sock_host: sock.address |> :inet.ntoa() |> to_string(),
+        sock_port: sock.port,
+        base_meta_11: base_meta_11,
+        base_meta_10: base_meta_10,
+        tags: nil
+      }
+
+      state = %{
+        ctx: ctx,
+        st: Step.take(out),
         buf: <<>>,
         # True after a 100 Continue has been written for this request.
         # The host uses it only when :body_limit is not the book's.
         cont_sent: false,
-        peer: peer,
-        sock: sock,
+        host_cache: nil,
         # Plain TCP with HTTP/2 on: the first bytes may be the preface.
-        h2c: if(opts.http2 != nil and opts.scheme == "http", do: opts),
-        peer_sock: {peer, sock},
+        h2c: h2c,
+        active: false,
         # Monotonic time of the first byte of the request in progress.
         # Nil while the connection is idle. `span` is set only while
         # `serve/3` has started a request span and not yet ended it.
         req_at: nil,
+        last_at: nil,
         span: nil
       }
 
-      {:continue, state}
+      if h2c == nil do
+        serve_h1(socket, state, <<>>)
+      else
+        {:continue, state}
+      end
     end
   end
 
@@ -143,6 +228,208 @@ defmodule MuroPlug.Handler do
     Session.serve(socket, opts, data)
   end
 
+  # Dedicated HTTP/1.1 receive loop with `{active, N}` reads and `:sys`
+  # support. Returns `{:close, state}`, `{:error, reason, state}`, or a
+  # WebSocket `{:continue, ws, {:persistent, timeout}}` tuple to
+  # `ThousandIsland.Handler`.
+  defp serve_h1(socket, state, initial_data) do
+    if socket.read_timer do
+      _ = Process.cancel_timer(socket.read_timer)
+    end
+
+    receive do
+      :read_timeout -> :ok
+    after
+      0 -> :ok
+    end
+
+    case Socket.setopts(socket, active: @active_n) do
+      :ok ->
+        :erlang.process_flag(:min_heap_size, @h1_min_heap_size)
+
+        tags =
+          if Socket.secure?(socket),
+            do: {:ssl, :ssl_closed, :ssl_error, :ssl_passive},
+            else: {:tcp, :tcp_closed, :tcp_error, :tcp_passive}
+
+        parent = parent_pid()
+        raw = socket.socket
+        ctx = %{state.ctx | tags: tags}
+        idle = ctx.cfg.idle
+        timer = arm_idle_timer(idle)
+
+        state = %{
+          Map.delete(state, :h2c)
+          | ctx: ctx,
+            active: true,
+            last_at: :erlang.monotonic_time()
+        }
+
+        if initial_data != <<>> do
+          case on_bytes(initial_data, socket, state) do
+            {:continue, %{active: true} = state} ->
+              h1_loop(socket, state, parent, raw, tags, idle, timer)
+
+            {:continue, state} ->
+              case Socket.setopts(socket, active: @active_n) do
+                :ok ->
+                  h1_loop(socket, %{state | active: true}, parent, raw, tags, idle, timer)
+
+                {:error, _} ->
+                  cancel_idle_timer(timer)
+                  {:close, state}
+              end
+
+            other ->
+              cancel_idle_timer(timer)
+              other
+          end
+        else
+          h1_loop(socket, state, parent, raw, tags, idle, timer)
+        end
+
+      {:error, _} ->
+        {:close, state}
+    end
+  end
+
+  defp arm_idle_timer(:infinity), do: nil
+  defp arm_idle_timer(idle), do: Process.send_after(self(), :muro_h1_idle, idle)
+
+  defp cancel_idle_timer(nil), do: :ok
+
+  defp cancel_idle_timer(timer) do
+    _ = Process.cancel_timer(timer)
+
+    receive do
+      :muro_h1_idle -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp h1_loop(
+         socket,
+         state,
+         parent,
+         raw,
+         {data_tag, closed_tag, error_tag, passive_tag} = tags,
+         idle,
+         timer
+       ) do
+    receive do
+      {^data_tag, ^raw, data} ->
+        case on_bytes(data, socket, state) do
+          {:continue, %{active: true} = state} ->
+            h1_loop(socket, state, parent, raw, tags, idle, timer)
+
+          {:continue, state} ->
+            case Socket.setopts(socket, active: @active_n) do
+              :ok ->
+                h1_loop(socket, %{state | active: true}, parent, raw, tags, idle, timer)
+
+              {:error, _} ->
+                cancel_idle_timer(timer)
+                {:close, state}
+            end
+
+          other ->
+            cancel_idle_timer(timer)
+            other
+        end
+
+      {^passive_tag, ^raw} ->
+        case Socket.setopts(socket, active: @active_n) do
+          :ok ->
+            h1_loop(socket, state, parent, raw, tags, idle, timer)
+
+          {:error, _} ->
+            cancel_idle_timer(timer)
+            {:close, state}
+        end
+
+      {:plug_conn, :sent} ->
+        h1_loop(socket, state, parent, raw, tags, idle, timer)
+
+      :muro_h1_idle ->
+        elapsed =
+          :erlang.convert_time_unit(
+            :erlang.monotonic_time() - state.last_at,
+            :native,
+            :millisecond
+          )
+
+        if elapsed >= idle do
+          {:error, :timeout, state}
+        else
+          new_timer = Process.send_after(self(), :muro_h1_idle, max(idle - elapsed, 1))
+          h1_loop(socket, state, parent, raw, tags, idle, new_timer)
+        end
+
+      {^closed_tag, ^raw} ->
+        cancel_idle_timer(timer)
+        {:close, state}
+
+      {^error_tag, ^raw, reason} ->
+        cancel_idle_timer(timer)
+        {:error, reason, state}
+
+      {:EXIT, ^parent, :shutdown} when parent != nil ->
+        cancel_idle_timer(timer)
+        _ = finish_request(state, socket, %{error: :shutdown})
+        {:close, %{state | span: nil, req_at: nil}}
+
+      {:EXIT, ^parent, reason} when parent != nil ->
+        cancel_idle_timer(timer)
+        {:error, reason, state}
+
+      {:system, from, request} ->
+        :sys.handle_system_msg(
+          request,
+          from,
+          parent,
+          __MODULE__,
+          [],
+          {socket, state, raw, tags, idle, timer}
+        )
+
+      _other ->
+        h1_loop(socket, state, parent, raw, tags, idle, timer)
+    end
+  end
+
+  defp parent_pid do
+    case :erlang.get(:"$ancestors") do
+      [pid | _] when is_pid(pid) -> pid
+      [name | _] when is_atom(name) -> Process.whereis(name)
+      _ -> nil
+    end
+  end
+
+  @doc false
+  def system_continue(parent, _debug, {socket, state, raw, tags, idle, timer}),
+    do: h1_loop(socket, state, parent, raw, tags, idle, timer)
+
+  @doc false
+  def system_terminate(reason, _parent, _debug, {socket, state, _raw, _tags, _idle, timer}) do
+    cancel_idle_timer(timer)
+    _ = handle_shutdown(socket, state)
+    _ = Socket.close(socket)
+    exit(reason)
+  end
+
+  @doc false
+  def system_code_change(misc, _module, _old_vsn, _extra), do: {:ok, misc}
+
+  @doc false
+  def system_get_state({socket, state, _raw, _tags, _idle, _timer}), do: {:ok, {socket, state}}
+
+  @doc false
+  def system_replace_state(fun, {socket, state, raw, tags, idle, timer}) do
+    {new_socket, new_state} = fun.({socket, state})
+    {:ok, {new_socket, new_state}, {new_socket, new_state, raw, tags, idle, timer}}
+  end
+
   @impl ThousandIsland.Handler
   def handle_data(data, socket, %Session{} = session) do
     case Session.handle_data(data, socket, session) do
@@ -155,8 +442,8 @@ defmodule MuroPlug.Handler do
     do: data |> Connection.handle_data(socket, ws) |> ws_continuation()
 
   def handle_data(data, socket, %{h2c: opts} = state) when opts != nil do
-    buf = <<state.buf::binary, data::binary>>
-    {peer, sock} = state.peer_sock
+    buf = if state.buf == <<>>, do: data, else: <<state.buf::binary, data::binary>>
+    %{peer: peer, sock: sock} = state.ctx
     pol = if http1_line?(buf), do: :polShared, else: :polH2Only
 
     case H2Frame.clearOpen(H2Frame.checkPreface(buf), 0, 0, pol) do
@@ -173,12 +460,14 @@ defmodule MuroPlug.Handler do
         start_h2(socket, opts, peer, sock, buf)
 
       :openHttp1 ->
-        handle_data(<<>>, socket, %{state | h2c: nil, buf: buf})
+        serve_h1(socket, %{state | h2c: nil, buf: <<>>}, buf)
     end
   end
 
-  def handle_data(data, socket, state) do
-    buf = <<state.buf::binary, data::binary>>
+  def handle_data(data, socket, state), do: on_bytes(data, socket, state)
+
+  defp on_bytes(data, socket, state) do
+    buf = if state.buf == <<>>, do: data, else: <<state.buf::binary, data::binary>>
     state = note_request(state, buf)
 
     # Shutdown already queued, and the Plug has not been entered (this
@@ -187,7 +476,11 @@ defmodule MuroPlug.Handler do
     if Shutdown.pending?() and state.span == nil do
       {:close, finish_request(state, socket, %{error: :shutdown})}
     else
-      act(Book.step(state.st, :bytes, state.buf, state.cfg), socket, state)
+      cfg = state.ctx.cfg
+
+      state.st
+      |> Step.stepFact(@fact_bytes, buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+      |> act(socket, state, false)
     end
   end
 
@@ -219,7 +512,8 @@ defmodule MuroPlug.Handler do
     # closes the socket after this callback. An idle connection has no
     # request span. A request whose headers or body were still arriving
     # ends with `:timeout`.
-    _ = Book.step(state.st, :now, state.buf, state.cfg)
+    cfg = state.ctx.cfg
+    _ = Step.stepFact(state.st, @fact_now, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
     _ = finish_request(state, socket, %{error: :timeout})
     :ok
   end
@@ -294,52 +588,65 @@ defmodule MuroPlug.Handler do
   # in statusHe, capScan, streamLen, and chunkStatus) for that decision
   # to live in the book. A header block past 16384 cannot be accepted
   # here: stepFact has already refused it.
-  @book_header_limit 16_384
-  @book_body_limit 16_384
 
-  defp act(out, socket, state) do
-    if state.cfg.header_limit == @book_header_limit and
-         state.cfg.body_limit == @book_body_limit do
-      act_book(out, socket, state)
-    else
-      case header_cap(state) do
-        nil ->
-          act_tuned(out, socket, state)
+  defp act(out, socket, %{ctx: %{default_limits?: true}} = state, check_shutdown?),
+    do: act_book(out, socket, state, check_shutdown?)
 
-        status ->
-          state = finish_request(state, socket, %{status: status, error: {:protocol, status}})
-          _ = Socket.send(socket, HTTP.status_close(status))
-          {:close, state}
-      end
+  defp act(out, socket, state, check_shutdown?) do
+    case header_cap(state) do
+      nil ->
+        act_tuned(out, socket, state, check_shutdown?)
+
+      status ->
+        state = finish_request(state, socket, %{status: status, error: {:protocol, status}})
+        _ = Socket.send(socket, HTTP.status_close(status))
+        {:close, state}
     end
   end
 
-  defp act_tuned(%{read_more: 1} = out, socket, state) do
+  defp act_tuned(
+         {:out, _, _, _, _, 1, _, _, _, _, _, _, _, _, _, _} = out,
+         socket,
+         state,
+         check_shutdown?
+       ) do
     if stream_early?(out, state) do
-      serve(promote(out, state), socket, state)
+      serve(promote(out, state), socket, state, check_shutdown?)
     else
-      {:continue, %{state | st: Book.take(out)}}
+      {:continue, %{state | st: Step.take(out)}}
     end
   end
 
-  defp act_tuned(%{phase: 3, span: 2} = out, socket, state) do
+  defp act_tuned(
+         {:out, 3, _, _, _, _, _, 2, _, _, _, _, _, _, _, _} = out,
+         socket,
+         state,
+         check_shutdown?
+       ) do
     if hold_body?(out, state) do
       {:continue, %{state | st: defer_st(out, state)}}
     else
-      serve(out, socket, state)
+      serve(out, socket, state, check_shutdown?)
     end
   end
 
-  defp act_tuned(out, socket, state), do: act_book(out, socket, state)
+  defp act_tuned(out, socket, state, check_shutdown?),
+    do: act_book(out, socket, state, check_shutdown?)
 
-  defp act_book(%{cover: 1}, socket, state),
+  defp act_book({:out, _, _, _, _, _, _, _, 1, _, _, _, _, _, _, _}, socket, state, _check?),
     do: {:close, finish_request(state, socket, %{error: :closed})}
 
-  defp act_book(%{phase: phase} = out, socket, state) when phase in [2, 5] do
+  defp act_book(
+         {:out, phase, code, _, status_now, _, _, _, _, _, _, _, _, _, _, _},
+         socket,
+         state,
+         _check?
+       )
+       when phase in [2, 5] do
     state =
-      if out.status_now == 1 and out.code > 0 do
-        _ = Socket.send(socket, HTTP.status_close(out.code))
-        finish_request(state, socket, %{status: out.code, error: {:protocol, out.code}})
+      if status_now == 1 and code > 0 do
+        _ = Socket.send(socket, HTTP.status_close(code))
+        finish_request(state, socket, %{status: code, error: {:protocol, code}})
       else
         # A request span still open (the write failed, or the book
         # closed without a status) ends once. A span already ended
@@ -350,20 +657,41 @@ defmodule MuroPlug.Handler do
     {:close, state}
   end
 
-  defp act_book(%{read_more: 1} = out, _socket, state),
-    do: {:continue, %{state | st: Book.take(out)}}
+  defp act_book(
+         {:out, _, _, _, _, 1, _, _, _, _, _, _, _, _, _, _} = out,
+         _socket,
+         state,
+         _check?
+       ),
+       do: {:continue, %{state | st: Step.take(out)}}
 
-  defp act_book(%{span: 6} = out, socket, state),
-    do: write_then(out, HTTP.continue(), socket, state)
+  defp act_book(
+         {:out, _, _, _, _, _, _, 6, _, _, _, _, _, _, _, _} = out,
+         socket,
+         state,
+         _check?
+       ),
+       do: write_then(out, HTTP.continue(), socket, state)
 
-  defp act_book(%{phase: 1, span: 2} = out, socket, state) do
-    state = finish_request(state, socket, %{status: out.code, error: {:protocol, out.code}})
-    write_then(out, HTTP.status_close(out.code), socket, state)
+  defp act_book(
+         {:out, 1, code, _, _, _, _, 2, _, _, _, _, _, _, _, _} = out,
+         socket,
+         state,
+         _check?
+       ) do
+    state = finish_request(state, socket, %{status: code, error: {:protocol, code}})
+    write_then(out, HTTP.status_close(code), socket, state)
   end
 
-  defp act_book(%{phase: 3, span: 2} = out, socket, state), do: serve(out, socket, state)
+  defp act_book(
+         {:out, 3, _, _, _, _, _, 2, _, _, _, _, _, _, _, _} = out,
+         socket,
+         state,
+         check_shutdown?
+       ),
+       do: serve(out, socket, state, check_shutdown?)
 
-  defp act_book(_out, _socket, state), do: {:close, state}
+  defp act_book(_out, _socket, state, _check?), do: {:close, state}
 
   # Unfinished headers park a scan cursor in te, saw_cl, and cl. Those
   # words are framing facts only once hend is a real header end.
@@ -372,7 +700,8 @@ defmodule MuroPlug.Handler do
 
   defp known_end?(_, _), do: false
 
-  defp header_cap(%{buf: buf, cfg: %{header_limit: limit}}) when limit < @book_header_limit do
+  defp header_cap(%{buf: buf, ctx: %{cfg: %{header_limit: limit}}})
+       when limit < @book_header_limit do
     size = byte_size(buf)
 
     if size > limit and Step.headerEnd(buf) > limit do
@@ -393,7 +722,8 @@ defmodule MuroPlug.Handler do
 
   # The book is still waiting on a body it would buffer at 16384.
   # The listener's lower body_limit streams it now.
-  defp stream_early?(out, %{buf: buf, cfg: %{body_limit: limit}}) when limit < @book_body_limit do
+  defp stream_early?(out, %{buf: buf, ctx: %{cfg: %{body_limit: limit}}})
+       when limit < @book_body_limit do
     case framing(out, buf) do
       {:cl, cl, false} -> cl > limit
       {:chunk, tail, false} -> tail > limit
@@ -405,7 +735,8 @@ defmodule MuroPlug.Handler do
 
   # The book already chose to stream because the body is past 16384.
   # The listener's higher body_limit keeps buffering.
-  defp hold_body?(out, %{buf: buf, cfg: %{body_limit: limit}}) when limit > @book_body_limit do
+  defp hold_body?(out, %{buf: buf, ctx: %{cfg: %{body_limit: limit}}})
+       when limit > @book_body_limit do
     case framing(out, buf) do
       {:cl, cl, false} -> cl > @book_body_limit and cl <= limit
       {:chunk, tail, false} -> tail > @book_body_limit and tail <= limit
@@ -415,7 +746,7 @@ defmodule MuroPlug.Handler do
 
   defp hold_body?(_out, _state), do: false
 
-  defp framing(%{hend: hend, te: te, saw_cl: saw, cl: cl}, buf) do
+  defp framing({:out, _, _, _, _, _, _, _, _, _, _, _, hend, te, saw, cl}, buf) do
     if known_end?(hend, buf) do
       done = hend + cl <= byte_size(buf)
 
@@ -424,7 +755,7 @@ defmodule MuroPlug.Handler do
           {:cl, cl, done}
 
         te == 1 and saw == 0 ->
-          {:chunk, byte_size(buf) - hend, Book.chunk_done?(%{hend: hend}, buf)}
+          {:chunk, byte_size(buf) - hend, Step.ckDone(Step.chunkScanAt(hend, buf))}
 
         true ->
           :other
@@ -434,23 +765,32 @@ defmodule MuroPlug.Handler do
     end
   end
 
-  defp promote(%{hend: hend, te: te, saw_cl: saw, cl: cl}, %{buf: buf}) do
-    Step.replyKeep(Step.keepOf(buf), hend, te, saw, cl) |> Book.out()
+  defp promote({:out, _, _, _, _, _, _, _, _, _, _, _, hend, te, saw, cl}, %{buf: buf}) do
+    Step.replyKeep(Step.keepOf(buf), hend, te, saw, cl)
   end
 
   # Phase 7 is the read after 100 Continue, so a later short body does
   # not park a second interim. Phase 0 is a read that has not sent one.
-  defp defer_st(%{hend: hend, te: te, saw_cl: saw, cl: cl}, state) do
+  defp defer_st({:out, _, _, _, _, _, _, _, _, _, _, _, hend, te, saw, cl}, state) do
     phase = if state.cont_sent, do: 7, else: 0
     {:st, phase, 0, 0, 0, hend, te, saw, cl}
   end
 
-  defp write_then(out, data, socket, state) do
+  defp write_then(
+         {:out, _, _, _, _, _, _, span, _, _, _, _, _, _, _, _} = out,
+         data,
+         socket,
+         state
+       ) do
     case Socket.send(socket, data) do
       :ok ->
-        n = IO.iodata_length(data)
-        state = if out.span == 6, do: %{state | cont_sent: true}, else: state
-        act(Book.step(Book.take(out), :wrote, state.buf, state.cfg, n, n), socket, state)
+        state = if span == 6, do: %{state | cont_sent: true}, else: state
+        cfg = state.ctx.cfg
+
+        out
+        |> Step.take()
+        |> Step.stepFact(@fact_wrote, state.buf, cfg.max_body, 1, 1, 0, 0, cfg.idle)
+        |> act(socket, state, true)
 
       {:error, _} ->
         failed(out, socket, state)
@@ -458,13 +798,21 @@ defmodule MuroPlug.Handler do
   end
 
   # A write failed: the book's write-failed fact (quiet, so it closes).
-  defp failed(out, socket, state),
-    do: act(Book.step(Book.take(out), :failed, state.buf, state.cfg), socket, state)
+  defp failed(out, socket, state) do
+    cfg = state.ctx.cfg
+
+    out
+    |> Step.take()
+    |> Step.stepFact(@fact_failed, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+    |> act(socket, state, true)
+  end
 
   ## One finished request
 
-  defp serve(req, socket, state) do
-    # Shutdown became visible after `wrote/6` looked, and no span is
+  defp serve(req, socket, state, false), do: serve_now(req, socket, state)
+
+  defp serve(req, socket, state, true) do
+    # Shutdown became visible after `wrote/5` looked, and no span is
     # open: a complete buffered follow-up. Drop it. `finish_request/3`
     # would open a span and stop it with `error: :shutdown`. An
     # incomplete request is not served here. `handle_shutdown/2` ends
@@ -479,73 +827,163 @@ defmodule MuroPlug.Handler do
   defp serve_now(req, socket, state) do
     buf = state.buf
     size = byte_size(buf)
-    hend = req.hend
-    views = Book.views(buf)
+    ctx = state.ctx
 
-    case body_of(req, buf, size, state.cfg) do
+    case body_of(req, buf, size, ctx.cfg) do
       {:error, _} ->
         state = finish_request(state, socket, %{status: 400, error: {:protocol, 400}})
         Socket.send(socket, HTTP.status_close(400))
         {:close, state}
 
       {body, tail} ->
-        headers = HTTP.headers(binary_part(buf, 0, hend), views.abs_host)
+        {body, leftover, state} = prepare_stream_body(body, socket, state)
+        {method, path, query, http11, abs_host, headers, host_val} = HTTP.parse_head(buf)
+        {host, port, state} = resolve_host_port(abs_host, host_val, ctx, state)
 
         payload = %Adapter{
           socket: socket,
-          cfg: state.cfg,
+          cfg: ctx.cfg,
           req: req,
-          peer: state.peer,
-          sock: state.sock,
-          http11: views.version == "HTTP/1.1",
-          head: views.method == "HEAD",
-          method: views.method,
+          peer: ctx.peer,
+          sock: ctx.sock,
+          http11: http11,
+          head: method == "HEAD",
+          method: method,
           headers: headers,
-          body: body
+          body: body,
+          leftover: leftover
         }
 
-        conn = build_conn(payload, views, headers, state)
-        Process.delete(Adapter.sent_key())
-        Process.delete(Adapter.body_error_key())
-        Telemetry.reset_bytes()
-        Telemetry.add_req(buffered_body(body))
+        conn = %Plug.Conn{
+          adapter: {Adapter, payload},
+          host: host,
+          method: method,
+          owner: self(),
+          path_info: split_path(path),
+          port: port,
+          remote_ip: ctx.peer.address,
+          query_string: query,
+          req_headers: headers,
+          request_path: path,
+          scheme: ctx.scheme_atom
+        }
 
-        span =
-          start_request(state, socket, %{conn: conn, http_version: version_of(views.version)})
+        :erlang.put(Adapter.sent_key(), false)
 
-        state = %{state | span: span}
-        result = call_plug(conn, state.plug)
-        reply = finish(result, req, tail, socket, state)
-        flush_sent()
-        reply
+        req_bytes =
+          case body do
+            :done ->
+              0
+
+            {:buffered, bin} ->
+              byte_size(bin)
+
+            _ ->
+              Telemetry.reset_bytes()
+              Telemetry.add_req(buffered_body(body))
+              :streamed
+          end
+
+        base_meta = if http11, do: ctx.base_meta_11, else: ctx.base_meta_10
+        start_time = state.req_at || :erlang.monotonic_time()
+        span = Telemetry.start_request_span(start_time, base_meta, conn)
+
+        result = call_plug(conn, ctx.plug)
+        finish(result, req, req_bytes, tail, socket, span, state)
+    end
+  end
+
+  # When the socket is in `{active, N}` mode and the request body must be
+  # pulled with `Socket.recv/3`, switch to passive mode and drain any
+  # already-queued packets from the mailbox into the body before running
+  # the Plug.
+  defp prepare_stream_body({:cl, prefix, rem}, socket, %{active: true} = state) do
+    extra = drain_active(socket, state.ctx.tags)
+    state = %{state | active: false}
+    k = byte_size(extra)
+
+    cond do
+      k == 0 ->
+        {{:cl, prefix, rem}, <<>>, state}
+
+      k < rem ->
+        {{:cl, <<prefix::binary, extra::binary>>, rem - k}, <<>>, state}
+
+      k == rem ->
+        {{:buffered, <<prefix::binary, extra::binary>>}, <<>>, state}
+
+      true ->
+        <<part::binary-size(^rem), rest::binary>> = extra
+        {{:buffered, <<prefix::binary, part::binary>>}, rest, state}
+    end
+  end
+
+  defp prepare_stream_body({:chunked, dec, pending}, socket, %{active: true} = state) do
+    extra = drain_active(socket, state.ctx.tags)
+    pending = if extra == <<>>, do: pending, else: <<pending::binary, extra::binary>>
+    {{:chunked, dec, pending}, <<>>, %{state | active: false}}
+  end
+
+  defp prepare_stream_body(body, _socket, state), do: {body, <<>>, state}
+
+  defp drain_active(socket, {data_tag, _closed_tag, _error_tag, passive_tag}) do
+    _ = Socket.setopts(socket, active: false)
+    drain_mailbox(socket.socket, data_tag, passive_tag, [])
+  end
+
+  defp drain_mailbox(raw, data_tag, passive_tag, acc) do
+    receive do
+      {^data_tag, ^raw, chunk} ->
+        drain_mailbox(raw, data_tag, passive_tag, [chunk | acc])
+
+      {^passive_tag, ^raw} ->
+        drain_mailbox(raw, data_tag, passive_tag, acc)
+    after
+      0 ->
+        case acc do
+          [] -> <<>>
+          [single] -> single
+          many -> IO.iodata_to_binary(:lists.reverse(many))
+        end
     end
   end
 
   # The body view, and the tail past this request. Streamed bodies end
   # at the buffer end in the book (framedEnd), so their tail is empty
   # and anything read past the body is the adapter's leftover.
-  defp body_of(%{te: 1} = req, buf, size, cfg) do
-    hend = req.hend
+  defp body_of({:out, _, _, _, _, _, _, _, _, _, _, _, hend, 0, 0, 0}, buf, size, _cfg) do
+    e = Step.framedEndAt(hend, 0, 0, 0, buf)
+    tail = if e == size, do: <<>>, else: binary_part(buf, e, size - e)
+    {:done, tail}
+  end
 
-    if Book.chunk_done?(req, buf) do
-      e = Book.framed_end(req, buf)
+  defp body_of({:out, _, _, _, _, _, _, _, _, _, _, _, hend, 1, saw_cl, cl}, buf, size, cfg) do
+    if Step.ckDone(Step.chunkScanAt(hend, buf)) do
+      e = Step.framedEndAt(hend, 1, saw_cl, cl, buf)
 
       case Chunked.decode_all(binary_part(buf, hend, e - hend)) do
-        {:ok, data, <<>>} -> {{:buffered, data}, binary_part(buf, e, size - e)}
-        _ -> {:error, :bad_chunk}
+        {:ok, data, <<>>} ->
+          tail = if e == size, do: <<>>, else: binary_part(buf, e, size - e)
+          {{:buffered, data}, tail}
+
+        _ ->
+          {:error, :bad_chunk}
       end
     else
       {{:chunked, Chunked.new(cfg.max_body), binary_part(buf, hend, size - hend)}, <<>>}
     end
   end
 
-  defp body_of(%{saw_cl: 1, hend: hend, cl: cl}, buf, size, _cfg) when hend + cl > size,
-    do: {{:cl, binary_part(buf, hend, size - hend), hend + cl - size}, <<>>}
+  defp body_of({:out, _, _, _, _, _, _, _, _, _, _, _, hend, 0, 1, cl}, buf, size, _cfg)
+       when hend + cl > size do
+    {{:cl, binary_part(buf, hend, size - hend), hend + cl - size}, <<>>}
+  end
 
-  defp body_of(req, buf, size, _cfg) do
-    e = Book.framed_end(req, buf)
-    body = if req.saw_cl == 1, do: {:buffered, binary_part(buf, req.hend, req.cl)}, else: :done
-    {body, binary_part(buf, e, size - e)}
+  defp body_of({:out, _, _, _, _, _, _, _, _, _, _, _, hend, te, saw_cl, cl}, buf, size, _cfg) do
+    e = Step.framedEndAt(hend, te, saw_cl, cl, buf)
+    body = if saw_cl == 1, do: {:buffered, binary_part(buf, hend, cl)}, else: :done
+    tail = if e == size, do: <<>>, else: binary_part(buf, e, size - e)
+    {body, tail}
   end
 
   defp call_plug(conn, {mod, opts}) do
@@ -554,43 +992,86 @@ defmodule MuroPlug.Handler do
     kind, reason -> {:raised, kind, reason, __STACKTRACE__}
   end
 
-  defp finish({:ok, %Plug.Conn{state: :set} = conn}, req, tail, socket, state),
-    do: finish({:ok, Plug.Conn.send_resp(conn)}, req, tail, socket, state)
+  defp finish({:ok, %Plug.Conn{state: :set} = conn}, req, req_bytes, tail, socket, span, state),
+    do: finish({:ok, Plug.Conn.send_resp(conn)}, req, req_bytes, tail, socket, span, state)
 
   defp finish(
          {:ok,
           %Plug.Conn{state: :upgraded, adapter: {Adapter, %{upgrade: {:websocket, _, _}} = p}} =
             conn},
          _req,
+         req_bytes,
          tail,
          socket,
+         span,
          state
-       ),
-       do: websocket(conn, p, tail, socket, state)
+       ) do
+    flush_sent_once()
+    websocket(conn, p, resolve_req_bytes(req_bytes), tail, socket, %{state | span: span})
+  end
 
-  defp finish({:ok, %Plug.Conn{adapter: {Adapter, p}} = conn}, req, tail, socket, state) do
-    case {p.resp, Process.get(Adapter.body_error_key())} do
-      {:unsent, error} when error != nil -> body_failed(error, req, socket, state)
-      {resp, _} -> answered(resp, p, conn, req, tail, socket, state)
+  defp finish(
+         {:ok,
+          %Plug.Conn{adapter: {Adapter, %Adapter{resp: {:done, out, resp_bytes}} = p}} = conn},
+         _req,
+         req_bytes,
+         tail,
+         socket,
+         span,
+         state
+       ) do
+    flush_sent_once()
+    done_at = Telemetry.stop_request_span(span, conn, resolve_req_bytes(req_bytes), resp_bytes)
+    wrote(out, p, tail, socket, done_at, state)
+  end
+
+  defp finish(
+         {:ok, %Plug.Conn{adapter: {Adapter, p}} = conn},
+         req,
+         req_bytes,
+         tail,
+         socket,
+         span,
+         state
+       ) do
+    flush_sent_once()
+    req_b = resolve_req_bytes(req_bytes)
+    state = %{state | span: span}
+
+    case p.resp do
+      :unsent ->
+        case :erlang.erase(Adapter.body_error_key()) do
+          error when error != :undefined ->
+            body_failed(error, req, req_b, socket, state)
+
+          :undefined ->
+            answered(:unsent, p, conn, req, req_b, tail, socket, state)
+        end
+
+      resp ->
+        answered(resp, p, conn, req, req_b, tail, socket, state)
     end
   end
 
-  defp finish({:raised, kind, reason, stack}, req, _tail, socket, state) do
-    error = Process.get(Adapter.body_error_key())
+  defp finish({:raised, kind, reason, stack}, req, req_bytes, _tail, socket, span, state) do
+    flush_sent_once()
+    state = %{state | span: span}
+    error = :erlang.erase(Adapter.body_error_key())
+    error = if error == :undefined, do: nil, else: error
 
     if error == nil and not upgrade_error?(reason) and status_of(kind, reason) >= 500,
       do: Logger.error(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
 
     cond do
-      Process.get(Adapter.sent_key()) ->
+      :erlang.get(Adapter.sent_key()) == true ->
         {kind, reason, stack} = unwrap_raise(kind, reason, stack)
         {:close, exception_request(state, kind, reason, stack)}
 
       error != nil ->
-        body_failed(error, req, socket, state)
+        body_failed(error, req, resolve_req_bytes(req_bytes), socket, state)
 
       upgrade_error?(reason) ->
-        upgrade_refused(reason, socket, state)
+        upgrade_refused(reason, resolve_req_bytes(req_bytes), socket, state)
 
       true ->
         {kind, reason, stack} = unwrap_raise(kind, reason, stack)
@@ -599,6 +1080,9 @@ defmodule MuroPlug.Handler do
     end
   end
 
+  defp resolve_req_bytes(:streamed), do: Telemetry.req_bytes()
+  defp resolve_req_bytes(n), do: n
+
   # A request that is not a WebSocket handshake, refused by the
   # adapter's upgrade/3 or by WebSockAdapter's early validation: its
   # status (400, or 426 with `sec-websocket-version: 13`), then close.
@@ -606,7 +1090,7 @@ defmodule MuroPlug.Handler do
   defp upgrade_error?(%{__struct__: WebSockAdapter.UpgradeError}), do: true
   defp upgrade_error?(_), do: false
 
-  defp upgrade_refused(error, socket, state) do
+  defp upgrade_refused(error, req_bytes, socket, state) do
     status = Map.get(error, :plug_status, 400)
     message = Exception.message(error)
 
@@ -618,14 +1102,21 @@ defmodule MuroPlug.Handler do
         {"date", HTTP.date()}
       ])
 
-    case Socket.send(socket, [data, message]) do
-      :ok -> Telemetry.add_resp(byte_size(message))
-      {:error, _} -> :ok
-    end
+    resp_bytes =
+      case Socket.send(socket, [data, message]) do
+        :ok -> byte_size(message)
+        {:error, _} -> 0
+      end
 
     # The handshake was refused before a WebSocket span exists. The
     # request span stops with the status, not an exception.
-    {:close, finish_request(state, socket, %{status: status, error: {:protocol, status}})}
+    {:close,
+     finish_request(state, socket, %{
+       status: status,
+       error: {:protocol, status},
+       req_bytes: req_bytes,
+       resp_bytes: resp_bytes
+     })}
   end
 
   # The Plug upgraded: write the 101 with its response headers, then run
@@ -633,22 +1124,48 @@ defmodule MuroPlug.Handler do
   defp websocket(
          conn,
          %Adapter{upgrade: {:websocket, {mod, ws_state, opts}, key}} = p,
+         req_bytes,
          tail,
          socket,
          state
        ) do
     if Adapter.unread_body?(p) do
       Socket.send(socket, HTTP.status_close(400))
-      {:close, finish_request(state, socket, %{status: 400, error: {:protocol, 400}})}
+
+      {:close,
+       finish_request(state, socket, %{
+         status: 400,
+         error: {:protocol, 400},
+         req_bytes: req_bytes,
+         resp_bytes: 0
+       })}
     else
       tail = if p.leftover != <<>>, do: p.leftover, else: tail
-      Process.put(Adapter.sent_key(), true)
+
+      {tail, state} =
+        if state.active do
+          extra = drain_active(socket, state.ctx.tags)
+          tail = if extra == <<>>, do: tail, else: <<tail::binary, extra::binary>>
+          {tail, %{state | active: false}}
+        else
+          {tail, state}
+        end
+
+      :erlang.put(Adapter.sent_key(), true)
       {extension, compress} = negotiate_deflate(p.headers, opts)
 
       case Socket.send(socket, MuroPlug.WebSocket.handshake(key, conn.resp_headers, extension)) do
         :ok ->
           origin = span_context(state)
-          _ = finish_request(state, socket, %{conn: %{conn | status: 101}, status: 101})
+
+          _ =
+            finish_request(state, socket, %{
+              conn: %{conn | status: 101},
+              status: 101,
+              req_bytes: req_bytes,
+              resp_bytes: 0
+            })
+
           ws = Connection.new(mod, opts, compress)
 
           ws = %{
@@ -661,13 +1178,22 @@ defmodule MuroPlug.Handler do
                 )
           }
 
+          :erlang.process_flag(:min_heap_size, @default_min_heap_size)
+          :erlang.garbage_collect()
+
           case Connection.init(ws, ws_state, tail, socket) do
             {:close, ws} -> {:close, ws}
             {_continue_or_linger, ws} -> {:continue, ws, {:persistent, ws.timeout}}
           end
 
         {:error, _} ->
-          {:close, finish_request(state, socket, %{status: 101, error: :closed})}
+          {:close,
+           finish_request(state, socket, %{
+             status: 101,
+             error: :closed,
+             req_bytes: req_bytes,
+             resp_bytes: 0
+           })}
       end
     end
   end
@@ -682,40 +1208,67 @@ defmodule MuroPlug.Handler do
   # A streamed body failed and nothing was sent. Bad framing or a total
   # past max is the book's overStatus span (400 or 413, then close). A
   # socket error mid-body has no status: close.
-  defp body_failed({:status, code}, req, socket, state),
-    do: act(Book.over_status(req, code), socket, state)
+  defp body_failed(
+         {:status, code},
+         {:out, _, _, _, _, _, _, _, _, _, _, _, hend, te, saw_cl, cl},
+         _req_bytes,
+         socket,
+         state
+       ) do
+    act(Step.overStatus(code, hend, te, saw_cl, cl), socket, state, true)
+  end
 
-  defp body_failed({:abort, _reason}, _req, socket, state),
-    do: {:close, finish_request(state, socket, %{error: :closed})}
+  defp body_failed({:abort, _reason}, _req, req_bytes, socket, state),
+    do:
+      {:close,
+       finish_request(state, socket, %{error: :closed, req_bytes: req_bytes, resp_bytes: 0})}
 
-  defp answered(resp, p, conn, req, tail, socket, state) do
+  defp answered(resp, p, conn, req, req_bytes, tail, socket, state) do
     case resp do
-      {:done, out, n} ->
-        state = finish_request(state, socket, %{conn: conn, status: conn.status})
-        wrote(out, n, p, tail, socket, state)
-
-      {:chunked, out, n} ->
-        last = if out.span == 4 and not p.head, do: "0\r\n\r\n", else: <<>>
+      {:chunked, {:out, _, _, _, _, _, _, span, _, _, _, _, _, _, _, _} = out, resp_bytes} ->
+        last = if span == 4 and not p.head, do: "0\r\n\r\n", else: <<>>
 
         case Socket.send(socket, last) do
           :ok ->
-            state = finish_request(state, socket, %{conn: conn, status: conn.status})
-            wrote(out, n + byte_size(last), p, tail, socket, state)
+            done_at = Telemetry.stop_request_span(state.span, conn, req_bytes, resp_bytes)
+            wrote(out, p, tail, socket, done_at, %{state | span: nil, req_at: nil})
 
           {:error, _} ->
             state =
-              finish_request(state, socket, %{conn: conn, status: conn.status, error: :closed})
+              finish_request(state, socket, %{
+                conn: conn,
+                status: conn.status,
+                error: :closed,
+                req_bytes: req_bytes,
+                resp_bytes: resp_bytes
+              })
 
             failed(out, socket, state)
         end
 
       {:failed, out} ->
-        state = finish_request(state, socket, %{conn: conn, status: conn.status, error: :closed})
+        state =
+          finish_request(state, socket, %{
+            conn: conn,
+            status: conn.status,
+            error: :closed,
+            req_bytes: req_bytes,
+            resp_bytes: 0
+          })
+
         failed(out, socket, state)
 
       :unsent ->
-        Logger.error("MuroPlug: #{inspect(elem(state.plug, 0))} returned without a response")
-        state = finish_request(state, socket, %{status: 500, error: :unsent})
+        Logger.error("MuroPlug: #{inspect(elem(state.ctx.plug, 0))} returned without a response")
+
+        state =
+          finish_request(state, socket, %{
+            status: 500,
+            error: :unsent,
+            req_bytes: req_bytes,
+            resp_bytes: 0
+          })
+
         refuse(req, socket, state)
     end
   end
@@ -723,54 +1276,118 @@ defmodule MuroPlug.Handler do
   # A handler that did not answer: the book's `hand` with href 1 and
   # owe_status 1 shuts with code 500 (book phase 5). The host renders
   # that code as a closing status so the client sees an answer.
-  defp refuse(req, socket, state) do
-    out = Book.hand(req, refused: true, owe: true)
-    if out.code > 0, do: Socket.send(socket, HTTP.status_close(out.code))
+  defp refuse({:out, _, _, _, _, _, _, _, _, _, _, keep, hend, te, saw_cl, cl}, socket, state) do
+    {:out, _, code, _, _, _, _, _, _, _, _, _, _, _, _, _} =
+      Step.hand(keep, 0, 0, 1, 1, 0, 0, 0, 1, hend, te, saw_cl, cl)
+
+    if code > 0, do: Socket.send(socket, HTTP.status_close(code))
     {:close, state}
   end
 
-  defp wrote(out, n, %Adapter{} = p, tail, socket, state) do
-    buf = state.buf
-    next = Book.step(Book.take(out), :wrote, buf, state.cfg, n, n)
-    # The response finished this request. A pipelined tail is a new one,
-    # unless the server is already shutting down: then the tail is
-    # discarded without starting a span, and the socket closes after
-    # this response. A partial request (`req_at` set) is a different
-    # case: `handle_shutdown/2` ends that span with `error: :shutdown`.
-    state = %{state | cont_sent: false}
+  defp wrote(out, %Adapter{} = p, tail, socket, done_at, state) do
+    ctx = state.ctx
+    cfg = ctx.cfg
 
-    cond do
-      Shutdown.pending?() ->
-        {:close, %{state | req_at: nil, span: nil}}
+    {:out, phase, _, _, _, want_read, _, _, cover, _, _, _, _, _, _, _} =
+      next =
+      Step.stepFact(Step.take(out), @fact_wrote, state.buf, cfg.max_body, 1, 1, 0, 0, cfg.idle)
 
-      next.phase in [2, 5] ->
-        {:close, state}
+    # Fast common path: completed non-pipelined keep-alive request on an
+    # active socket with default limits — one single state update.
+    if tail == <<>> and p.leftover == <<>> and state.active and ctx.default_limits? and
+         cover == 0 and want_read == 1 and phase not in [2, 5] and p.body == :done do
+      {:continue,
+       %{
+         state
+         | st: Step.take(next),
+           buf: <<>>,
+           cont_sent: false,
+           req_at: nil,
+           last_at: done_at,
+           span: nil
+       }}
+    else
+      # The response finished this request. A pipelined tail is a new one,
+      # unless the server is already shutting down: then the tail is
+      # discarded without starting a span, and the socket closes after
+      # this response. A partial request (`req_at` set) is a different
+      # case: `handle_shutdown/2` ends that span with `error: :shutdown`.
+      state =
+        if state.cont_sent,
+          do: %{state | cont_sent: false, last_at: done_at},
+          else: %{state | last_at: done_at}
 
-      Adapter.body_open?(p) ->
-        {:close, state}
+      has_next? = tail != <<>> or p.leftover != <<>>
 
-      p.leftover != <<>> ->
-        # A streamed body ended inside this read: the book is idle and
-        # the leftover is the next request's first bytes.
-        state = arm_request(%{state | st: Book.take(next)}, p.leftover)
-        act(Book.step(state.st, :bytes, state.buf, state.cfg), socket, state)
+      cond do
+        (has_next? or not state.active) and Shutdown.pending?() ->
+          {:close, %{state | req_at: nil, span: nil}}
 
-      true ->
-        act(next, socket, arm_request(state, tail))
+        phase in [2, 5] ->
+          {:close, %{state | req_at: nil, span: nil}}
+
+        Adapter.body_open?(p) ->
+          {:close, %{state | req_at: nil, span: nil}}
+
+        p.leftover != <<>> ->
+          # A streamed body ended inside this read: the book is idle and
+          # the leftover is the next request's first bytes.
+          state = arm_request(%{state | st: Step.take(next)}, p.leftover)
+
+          state.st
+          |> Step.stepFact(@fact_bytes, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+          |> act(socket, state, true)
+
+        true ->
+          act(next, socket, arm_request(state, tail), true)
+      end
+    end
+  end
+
+  defp split_path("/"), do: []
+
+  defp split_path(path) do
+    for segment <- :binary.split(path, "/", [:global]), segment != "", do: segment
+  end
+
+  defp resolve_host_port(abs_host, host_val, ctx, state) do
+    case abs_host || host_val do
+      nil ->
+        {ctx.sock_host, ctx.sock_port, state}
+
+      v ->
+        case state.host_cache do
+          {^v, host, port} ->
+            {host, port, state}
+
+          _ ->
+            {host, port} = parse_host_port(v, ctx.sock_port)
+            {host, port, %{state | host_cache: {v, host, port}}}
+        end
     end
   end
 
   defp build_conn(payload, views, headers, state) do
-    {host, port} = host_port(headers, views.abs_host, state)
-    uri = %URI{scheme: state.scheme, host: host, port: port, path: views.path, query: views.query}
+    ctx = state.ctx
+    {host, port} = host_port(headers, views.abs_host, ctx)
 
-    {Adapter, payload}
-    |> Plug.Conn.Adapter.conn(views.method, uri, state.peer.address, headers)
-    |> Map.put(:owner, self())
+    %Plug.Conn{
+      adapter: {Adapter, payload},
+      host: host,
+      method: views.method,
+      owner: self(),
+      path_info: split_path(views.path),
+      port: port,
+      remote_ip: ctx.peer.address,
+      query_string: views.query || "",
+      req_headers: headers,
+      request_path: views.path,
+      scheme: ctx.scheme_atom
+    }
   end
 
-  defp host_port(headers, abs_host, state) do
-    default = state.sock.port
+  defp host_port(headers, abs_host, ctx) do
+    default = ctx.sock_port
 
     case abs_host do
       v when is_binary(v) ->
@@ -779,7 +1396,7 @@ defmodule MuroPlug.Handler do
       nil ->
         case List.keyfind(headers, "host", 0) do
           {_, v} -> parse_host_port(v, default)
-          nil -> {state.sock.address |> :inet.ntoa() |> to_string(), default}
+          nil -> {ctx.sock_host, default}
         end
     end
   end
@@ -808,9 +1425,9 @@ defmodule MuroPlug.Handler do
   defp status_of(:error, reason), do: Plug.Exception.status(reason)
   defp status_of(_, _), do: 500
 
-  defp flush_sent do
+  defp flush_sent_once do
     receive do
-      {:plug_conn, :sent} -> flush_sent()
+      {:plug_conn, :sent} -> :ok
     after
       0 -> :ok
     end
@@ -843,19 +1460,18 @@ defmodule MuroPlug.Handler do
 
   # Remember the first byte. A later read of the same request keeps
   # `req_at`. An empty buffer is idle.
-  defp note_request(%{req_at: at} = state, buf) when is_integer(at), do: %{state | buf: buf}
+  defp note_request(%{req_at: at} = state, buf) when is_integer(at),
+    do: %{state | buf: buf, last_at: :erlang.monotonic_time()}
+
   defp note_request(state, buf), do: arm_request(state, buf)
 
+  defp arm_request(state, <<>>), do: %{state | buf: <<>>, span: nil, req_at: nil}
+
   defp arm_request(state, buf) do
-    %{
-      state
-      | buf: buf,
-        span: nil,
-        req_at: if(buf == <<>>, do: nil, else: System.monotonic_time())
-    }
+    now = :erlang.monotonic_time()
+    %{state | buf: buf, span: nil, req_at: now, last_at: now}
   end
 
-  defp buffered_body({:buffered, bin}) when is_binary(bin), do: byte_size(bin)
   defp buffered_body({:cl, prefix, _rem}) when is_binary(prefix), do: byte_size(prefix)
   defp buffered_body(_body), do: 0
 
@@ -868,7 +1484,7 @@ defmodule MuroPlug.Handler do
 
     version = extra[:http_version] || version_of(request_version(state.buf))
 
-    %{plug: state.plug, http_version: version}
+    %{plug: state.ctx.plug, http_version: version}
     |> maybe_put(:conn, extra[:conn])
     |> maybe_put(:connection_telemetry_span_context, Telemetry.connection_context(socket))
     |> then(&Telemetry.start_span(:request, measurements, &1))
@@ -879,15 +1495,18 @@ defmodule MuroPlug.Handler do
   defp finish_request(%{span: nil, req_at: nil} = state, _socket, _extra), do: state
 
   defp finish_request(state, socket, extra) do
-    if state.span == nil, do: Telemetry.reset_bytes()
-
-    span =
+    {span, default_req} =
       case state.span do
-        %Telemetry{} = span -> span
-        _ -> start_request(state, socket, late_meta(state, extra))
+        %Telemetry{} = span -> {span, Telemetry.req_bytes()}
+        _ -> {start_request(state, socket, late_meta(state, extra)), 0}
       end
 
-    Telemetry.stop_span(span, byte_measurements(), stop_meta(extra))
+    meas = %{
+      req_body_bytes: Map.get(extra, :req_bytes, default_req),
+      resp_body_bytes: Map.get(extra, :resp_bytes, 0)
+    }
+
+    Telemetry.stop_span(span, meas, stop_meta(extra))
     %{state | span: nil, req_at: nil}
   end
 
@@ -903,10 +1522,6 @@ defmodule MuroPlug.Handler do
     |> maybe_put(:conn, extra[:conn])
     |> maybe_put(:status, extra[:status])
     |> maybe_put(:error, extra[:error])
-  end
-
-  defp byte_measurements do
-    %{req_body_bytes: Telemetry.req_bytes(), resp_body_bytes: Telemetry.resp_bytes()}
   end
 
   defp exception_request(%{span: %Telemetry{} = span} = state, kind, reason, stack) do
@@ -943,12 +1558,14 @@ defmodule MuroPlug.Handler do
         views = Book.views(buf)
         headers = HTTP.headers(binary_part(buf, 0, hend), views.abs_host)
 
+        ctx = state.ctx
+
         payload = %Adapter{
           socket: nil,
-          cfg: state.cfg,
+          cfg: ctx.cfg,
           req: %{hend: hend},
-          peer: state.peer,
-          sock: state.sock,
+          peer: ctx.peer,
+          sock: ctx.sock,
           http11: views.version == "HTTP/1.1",
           head: views.method == "HEAD",
           method: views.method,
