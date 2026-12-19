@@ -1,7 +1,7 @@
 defmodule MuroPlug.H2ConnectionTest do
   use ExUnit.Case, async: true
 
-  alias MuroPlug.H2.{Connection, Headers}
+  alias MuroPlug.H2.{Connection, Frame, Headers}
   alias MuroPlug.H2Raw
 
   # The pure connection value: bytes in, bytes and events out.
@@ -126,6 +126,41 @@ defmodule MuroPlug.H2ConnectionTest do
     c = Connection.shutdown(c)
     assert Connection.closing?(c)
     assert {[{7, 0, 0, <<0::32, 0::32>>}], _} = out(c)
+  end
+
+  test "preface_error/1 queues GOAWAY PROTOCOL_ERROR after SETTINGS and closes" do
+    c = Connection.new() |> Connection.preface_error()
+    assert Connection.closing?(c)
+    assert [{4, 0, 0, _}, {7, 0, 0, <<0::32, 1::32>>}] = elem(out(c), 0)
+  end
+
+  test "Frame.clearOpen/4 matches the h2.muro cleartext opening equations" do
+    # These equations are skipped in test/h2_frame_book_test.exs because
+    # their U64 counter arguments normalize to machine terms.
+    assert Frame.clearOpen(:prefaceBad, 0, 0, :polShared) == :openHttp1
+    assert Frame.clearOpen(:prefaceBad, 0, 0, :polH2Only) == :openH2Err
+    assert Frame.clearOpen(:prefacePartial, 0, 0, :polShared) == :openWait
+    assert Frame.clearOpen(:prefacePartial, 0, 0, :polH2Only) == :openWait
+    assert Frame.clearOpen(:prefacePartial, 1, 0, :polShared) == :openHttp1
+    assert Frame.clearOpen(:prefacePartial, 1, 0, :polH2Only) == :openH2Err
+    assert Frame.clearOpen(:prefacePartial, 0, 1, :polShared) == :openHttp1
+    assert Frame.clearOpen(:prefacePartial, 0, 1, :polH2Only) == :openH2Err
+    assert Frame.clearOpen(:prefaceOk, 0, 0, :polShared) == :openHttp2
+    assert Frame.clearOpen(:prefaceOk, 1, 1, :polH2Only) == :openHttp2
+
+    # Every strict prefix of the preface classifies as :prefacePartial.
+    preface = H2Raw.preface()
+
+    for n <- 0..(byte_size(preface) - 1) do
+      pre = Frame.checkPreface(binary_part(preface, 0, n))
+      assert pre == :prefacePartial
+      assert Frame.clearOpen(pre, 0, 0, :polShared) == :openWait
+      assert Frame.clearOpen(pre, 0, 0, :polH2Only) == :openWait
+      assert Frame.clearOpen(pre, 1, 0, :polShared) == :openHttp1
+      assert Frame.clearOpen(pre, 1, 0, :polH2Only) == :openH2Err
+      assert Frame.clearOpen(pre, 0, 1, :polShared) == :openHttp1
+      assert Frame.clearOpen(pre, 0, 1, :polH2Only) == :openH2Err
+    end
   end
 
   test "a WINDOW_UPDATE increment past 2^31-1 does not raise ArgumentError" do

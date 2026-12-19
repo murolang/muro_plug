@@ -230,6 +230,22 @@ defmodule MuroPlug.H2.Session do
     end
   end
 
+  @doc """
+  Reject an invalid or incomplete cleartext preface: write the server's
+  initial SETTINGS and a GOAWAY PROTOCOL_ERROR frame.
+  """
+  @spec reject_preface(Socket.t(), map()) :: :ok
+  def reject_preface(socket, opts) do
+    {out, _conn} =
+      opts.http2
+      |> Connection.new()
+      |> Connection.preface_error()
+      |> Connection.take_out()
+
+    _ = Socket.send(socket, out)
+    :ok
+  end
+
   @doc "Bytes from the socket."
   @spec handle_data(binary(), Socket.t(), t()) :: {:continue | :close, t()}
   def handle_data(data, socket, %__MODULE__{} = s) do

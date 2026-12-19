@@ -444,20 +444,20 @@ defmodule MuroPlug.Handler do
   def handle_data(data, socket, %{h2c: opts} = state) when opts != nil do
     buf = if state.buf == <<>>, do: data, else: <<state.buf::binary, data::binary>>
     %{peer: peer, sock: sock} = state.ctx
-    pol = if http1_line?(buf), do: :polShared, else: :polH2Only
 
-    case H2Frame.clearOpen(H2Frame.checkPreface(buf), 0, 0, pol) do
+    case clear_open(buf, 0, 0) do
       :openHttp2 ->
         start_h2(socket, opts, peer, sock, buf)
 
       :openWait ->
-        {:continue, %{state | buf: buf}}
+        {:continue, note_request(state, buf)}
 
       :openH2Err ->
         # A first line that cannot be an HTTP/1 request line, on a port
         # where HTTP/2 is also spoken, is an invalid connection preface:
         # the connection answers GOAWAY with PROTOCOL_ERROR (RFC 9113 3.4).
-        start_h2(socket, opts, peer, sock, buf)
+        :ok = Session.reject_preface(socket, opts)
+        {:close, %{state | h2c: nil, buf: <<>>, req_at: nil, span: nil}}
 
       :openHttp1 ->
         serve_h1(socket, %{state | h2c: nil, buf: <<>>}, buf)
@@ -484,6 +484,11 @@ defmodule MuroPlug.Handler do
     end
   end
 
+  defp clear_open(buf, peer_end, idle) do
+    pol = if http1_line?(buf), do: :polShared, else: :polH2Only
+    H2Frame.clearOpen(H2Frame.checkPreface(buf), peer_end, idle, pol)
+  end
+
   # False when `buf` holds a whole first line that does not end in
   # `HTTP/1.0` or `HTTP/1.1`. A request that merely is malformed (a bad
   # target, a missing Host) still ends its first line that way, and the
@@ -507,6 +512,36 @@ defmodule MuroPlug.Handler do
     :ok
   end
 
+  def handle_timeout(socket, %{h2c: opts} = state) when opts != nil do
+    case clear_open(state.buf, 0, 1) do
+      :openH2Err ->
+        # RFC 9113 3.4: a stalled preface prefix whose first line is
+        # already not HTTP/1 is an invalid connection preface. The
+        # socket is still open here, so send SETTINGS + GOAWAY
+        # PROTOCOL_ERROR before Thousand Island closes it.
+        Session.reject_preface(socket, opts)
+
+      :openHttp1 ->
+        cfg = state.ctx.cfg
+
+        st =
+          if state.buf == <<>> do
+            state.st
+          else
+            state.st
+            |> Step.stepFact(@fact_bytes, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+            |> Step.take()
+          end
+
+        _ = Step.stepFact(st, @fact_now, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+        _ = finish_request(state, socket, %{error: :timeout})
+        :ok
+
+      :openHttp2 ->
+        :ok
+    end
+  end
+
   def handle_timeout(socket, state) do
     # NOW while reading or idle closes in the book. Thousand Island
     # closes the socket after this callback. An idle connection has no
@@ -526,6 +561,23 @@ defmodule MuroPlug.Handler do
     :ok
   end
 
+  def handle_close(socket, %{h2c: opts} = state) when opts != nil do
+    case clear_open(state.buf, 1, 0) do
+      :openH2Err ->
+        # Best-effort GOAWAY PROTOCOL_ERROR when the socket is still
+        # writable (e.g. a peer half-close with `exit_on_close: false`);
+        # ignored if already closed. No HTTP/1.1 request span.
+        Session.reject_preface(socket, opts)
+
+      :openHttp1 ->
+        _ = finish_request(state, socket, %{error: :closed})
+        :ok
+
+      :openHttp2 ->
+        :ok
+    end
+  end
+
   def handle_close(socket, state), do: _ = finish_request(state, socket, %{error: :closed})
 
   @impl ThousandIsland.Handler
@@ -533,6 +585,14 @@ defmodule MuroPlug.Handler do
 
   def handle_shutdown(socket, %Connection{} = ws) do
     _ = Connection.handle_shutdown(socket, ws)
+    :ok
+  end
+
+  def handle_shutdown(socket, %{h2c: opts} = state) when opts != nil do
+    if http1_line?(state.buf) do
+      _ = finish_request(state, socket, %{error: :shutdown})
+    end
+
     :ok
   end
 
@@ -550,6 +610,17 @@ defmodule MuroPlug.Handler do
   def handle_error(reason, _socket, %Connection{} = ws) do
     _ = Connection.handle_error(reason, ws)
     :ok
+  end
+
+  def handle_error(_reason, socket, %{h2c: opts} = state) when opts != nil do
+    case clear_open(state.buf, 1, 0) do
+      :openHttp1 ->
+        _ = finish_request(state, socket, %{error: :closed})
+        :ok
+
+      _ ->
+        :ok
+    end
   end
 
   def handle_error(_reason, socket, state),

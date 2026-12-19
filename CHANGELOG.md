@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Route cleartext h2c opening timeouts and peer closes in
+  `MuroPlug.Handler` through `MuroPlug.H2.Frame.clearOpen/4` (with
+  `idle = 1` on `handle_timeout/2` and `peerEnd = 1` on
+  `handle_close/2`): a stalled or ended preface prefix whose first line
+  cannot be HTTP/1 (such as `PRI * HTTP/2.0\r\n`) now answers with
+  `SETTINGS` and `GOAWAY PROTOCOL_ERROR` instead of closing silently,
+  while an incomplete HTTP/1-compatible prefix (such as `PR`) closes as
+  HTTP/1.1 and reports its request span. Clarify the `README.md` note on
+  relative book paths in `muro.exs`.
 * Cut per-request HTTP/2 process hops, socket writes, and host overhead
   while keeping every protocol decision in the checked books and keeping
   telemetry spans, shutdown behavior, and the public API unchanged:

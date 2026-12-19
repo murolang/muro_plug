@@ -226,6 +226,10 @@ defmodule MuroPlug.H2.Connection do
   @spec shutdown(t()) :: t()
   def shutdown(%__MODULE__{} = c), do: %{goaway(c, @no_error) | closing: true}
 
+  @doc "An invalid or unfinished connection preface: GOAWAY PROTOCOL_ERROR."
+  @spec preface_error(t()) :: t()
+  def preface_error(%__MODULE__{} = c), do: %{goaway(c, @protocol_error) | closing: true}
+
   @doc """
   A handler wrote part of a response on stream `sid`, and `from` is told
   when the bytes are queued.

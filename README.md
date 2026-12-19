@@ -345,9 +345,11 @@ upgrade_adapter(:websocket) ──▶ MuroPlug.Ws.Upgrade (ws/upgrade.muro)
 * The protocol books come from the `muro_http` compile-time dependency
   (`priv/muro/{http,http2,ws}` in `muro_http`; `muro_plug` does not
   vendor copies in its own `priv/`). `muro.exs` resolves the
-  `muro_http` path from Mix relative to the project root, so custom
-  `:deps_path` setups still work and generated headers always record
-  relative paths.
+  `muro_http` path from Mix relative to the project root, so a custom
+  `:deps_path` inside the project root still works and keeps relative
+  paths in generated headers (`Path.relative_to/2` leaves a
+  `:deps_path` outside the project root absolute, and `Muro.Manifest`
+  refuses book paths outside the project root).
   For HTTP/1.1 (`http/step.muro`, `request.muro`, `limits.muro`):
   a finished header block is 400 when a field name is not a
   non-empty tchar token, when a value contains NUL or another CTL

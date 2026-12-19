@@ -141,4 +141,171 @@ defmodule MuroPlug.H2ConformanceTest do
       assert {:ok, %{status: 400}, _} = read(s)
     end
   end
+
+  describe "cleartext h2c opening timeout and peer close (clearOpen)" do
+    defp attach_request_telemetry(plug) do
+      parent = self()
+      id = "muro-plug-h2c-open-#{System.unique_integer([:positive])}"
+
+      :ok =
+        :telemetry.attach_many(
+          id,
+          [
+            [:muro_plug, :request, :start],
+            [:muro_plug, :request, :stop],
+            [:muro_plug, :request, :exception]
+          ],
+          fn event, meas, meta, _ ->
+            if meta[:plug] == plug, do: send(parent, {:tel, event, meas, meta})
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      :ok
+    end
+
+    test "stalled PRI * HTTP/2.0\\r\\n (idle on :polH2Only) answers SETTINGS + GOAWAY PROTOCOL_ERROR" do
+      plug = {H2App, test: self(), tag: make_ref()}
+      attach_request_telemetry(plug)
+      port = serve(plug, idle_timeout: 150)
+
+      for prefix <- [
+            "PRI * HTTP/2.0\r\n",
+            "PRI * HTTP/2.0\r\n\r\n",
+            "PRI * HTTP/2.0\r\n\r\nSM"
+          ] do
+        s = connect(port)
+        :ok = :gen_tcp.send(s, prefix)
+        c = %R{sock: {:tcp, s}, enc: HPAX.new(4096), dec: HPAX.new(4096)}
+        assert {:closed, frames, _} = R.drain(c, [], 2_000)
+        :gen_tcp.close(s)
+        assert [{:settings, 0, 0, _} | _] = frames
+        assert R.goaway_code(frames) == @protocol_error
+      end
+
+      refute_receive {:tel, _, _, _}, 50
+    end
+
+    test "stalled prefix split across writes transitions to :polH2Only and answers GOAWAY PROTOCOL_ERROR" do
+      plug = {H2App, test: self(), tag: make_ref()}
+      attach_request_telemetry(plug)
+      port = serve(plug, idle_timeout: 150)
+
+      s = connect(port)
+      :ok = :gen_tcp.send(s, "PRI * ")
+      Process.sleep(20)
+      :ok = :gen_tcp.send(s, "HTTP/2.0\r\n")
+      c = %R{sock: {:tcp, s}, enc: HPAX.new(4096), dec: HPAX.new(4096)}
+      assert {:closed, frames, _} = R.drain(c, [], 2_000)
+      :gen_tcp.close(s)
+      assert [{:settings, 0, 0, _} | _] = frames
+      assert R.goaway_code(frames) == @protocol_error
+      refute_receive {:tel, _, _, _}, 50
+    end
+
+    test "stalled HTTP/1-compatible prefix (idle on :polShared) closes quietly as HTTP/1.1" do
+      plug = {H2App, test: self(), tag: make_ref()}
+      attach_request_telemetry(plug)
+      port = serve(plug, idle_timeout: 150)
+
+      s = connect(port)
+      :ok = :gen_tcp.send(s, "PR")
+      assert {:error, :closed} = :gen_tcp.recv(s, 0, 2_000)
+      :gen_tcp.close(s)
+
+      assert_receive {:tel, [:muro_plug, :request, :start], _, start_meta}, 2_000
+      assert_receive {:tel, [:muro_plug, :request, :stop], stop_meas, stop_meta}, 2_000
+      assert stop_meta.telemetry_span_context == start_meta.telemetry_span_context
+      assert stop_meta.http_version == :"HTTP/1.1"
+      assert stop_meta.error == :timeout
+      assert stop_meas.duration > 0
+      refute_receive {:tel, _, _, _}, 50
+    end
+
+    test "idle empty cleartext connection closes quietly with no request span" do
+      plug = {H2App, test: self(), tag: make_ref()}
+      attach_request_telemetry(plug)
+      port = serve(plug, idle_timeout: 150)
+
+      s = connect(port)
+      assert {:error, :closed} = :gen_tcp.recv(s, 0, 2_000)
+      :gen_tcp.close(s)
+      refute_receive {:tel, _, _, _}, 50
+    end
+
+    test "peer half-close on PRI * HTTP/2.0\\r\\n (:polH2Only) answers SETTINGS + GOAWAY PROTOCOL_ERROR" do
+      plug = {H2App, test: self(), tag: make_ref()}
+      attach_request_telemetry(plug)
+
+      port =
+        serve(plug,
+          thousand_island_options: [transport_options: [exit_on_close: false]]
+        )
+
+      s = connect(port)
+      :ok = :gen_tcp.send(s, "PRI * HTTP/2.0\r\n")
+      :ok = :gen_tcp.shutdown(s, :write)
+      c = %R{sock: {:tcp, s}, enc: HPAX.new(4096), dec: HPAX.new(4096)}
+      assert {:closed, frames, _} = R.drain(c, [], 2_000)
+      :gen_tcp.close(s)
+      assert [{:settings, 0, 0, _} | _] = frames
+      assert R.goaway_code(frames) == @protocol_error
+      refute_receive {:tel, _, _, _}, 50
+    end
+
+    test "peer half-close on HTTP/1-compatible prefix (:polShared) closes quietly as HTTP/1.1" do
+      plug = {H2App, test: self(), tag: make_ref()}
+      attach_request_telemetry(plug)
+
+      port =
+        serve(plug,
+          thousand_island_options: [transport_options: [exit_on_close: false]]
+        )
+
+      s = connect(port)
+      :ok = :gen_tcp.send(s, "PR")
+      :ok = :gen_tcp.shutdown(s, :write)
+      assert {:error, :closed} = :gen_tcp.recv(s, 0, 2_000)
+      :gen_tcp.close(s)
+
+      assert_receive {:tel, [:muro_plug, :request, :start], _, start_meta}, 2_000
+      assert_receive {:tel, [:muro_plug, :request, :stop], _, stop_meta}, 2_000
+      assert stop_meta.telemetry_span_context == start_meta.telemetry_span_context
+      assert stop_meta.http_version == :"HTTP/1.1"
+      assert stop_meta.error == :closed
+      refute_receive {:tel, _, _, _}, 50
+    end
+
+    test "peer close on default TCP transport distinguishes :polH2Only, :polShared, and empty" do
+      plug = {H2App, test: self(), tag: make_ref()}
+      attach_request_telemetry(plug)
+      port = serve(plug, [])
+
+      # Empty connection: no request span.
+      s0 = connect(port)
+      :ok = :gen_tcp.close(s0)
+      refute_receive {:tel, _, _, _}, 50
+
+      # :polH2Only prefix: closed as :openH2Err, no HTTP/1.1 request span.
+      s1 = connect(port)
+      :ok = :gen_tcp.send(s1, "PRI * HTTP/2.0\r\n")
+      Process.sleep(20)
+      :ok = :gen_tcp.close(s1)
+      refute_receive {:tel, _, _, _}, 50
+
+      # :polShared prefix: closed as :openHttp1 with :closed request span.
+      s2 = connect(port)
+      :ok = :gen_tcp.send(s2, "PR")
+      Process.sleep(20)
+      :ok = :gen_tcp.close(s2)
+
+      assert_receive {:tel, [:muro_plug, :request, :start], _, start_meta}, 2_000
+      assert_receive {:tel, [:muro_plug, :request, :stop], _, stop_meta}, 2_000
+      assert stop_meta.telemetry_span_context == start_meta.telemetry_span_context
+      assert stop_meta.http_version == :"HTTP/1.1"
+      assert stop_meta.error == :closed
+      refute_receive {:tel, _, _, _}, 50
+    end
+  end
 end
