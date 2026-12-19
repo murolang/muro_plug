@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Reject unknown top-level options in `MuroPlug.start_link/1`,
+  `MuroPlug.child_spec/1`, and `MuroPlug.PhoenixAdapter.child_specs/2`
+  with `ArgumentError` naming the unknown option keys instead of
+  silently ignoring them (and deduplicate keys before checking so
+  repeated valid options are not misreported).
 * Route cleartext h2c opening timeouts and peer closes in
   `MuroPlug.Handler` through `MuroPlug.H2.Frame.clearOpen/4` (with
   `idle = 1` on `handle_timeout/2` and `peerEnd = 1` on

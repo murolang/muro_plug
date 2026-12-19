@@ -108,6 +108,8 @@ defmodule MuroPlug do
       sent GOAWAY and closed.
     * `:thousand_island_options` — passed to `ThousandIsland`. Its
       `:transport_options` go to the transport (`:gen_tcp` or `:ssl`).
+    * `:id` — supervisor child id (`child_spec/1` only). Defaults to
+      `MuroPlug`.
 
   With `scheme: :https` these TLS options are passed to `:ssl` after
   `Plug.SSL.configure/1`, the same checks Plug.Cowboy and Bandit run:
@@ -126,9 +128,9 @@ defmodule MuroPlug do
   [transport_options: ...]`; top-level ones win. `:ssl` is started
   before the listener.
 
-  An invalid `:scheme`, missing TLS key or certificate, or TLS options
-  given with `scheme: :http` (top-level or in `:transport_options`)
-  raise `ArgumentError`.
+  Unknown top-level options, an invalid `:scheme`, missing TLS key or
+  certificate, or TLS options given with `scheme: :http` (top-level or
+  in `:transport_options`) raise `ArgumentError`.
 
   WebSocket upgrades (`ws://` over `:http`, `wss://` over `:https`) go
   through the `WebSock` API; see `MuroPlug.WebSocket`. They are an
@@ -144,6 +146,20 @@ defmodule MuroPlug do
 
   For Phoenix, see `MuroPlug.PhoenixAdapter`.
   """
+
+  @options [
+    :plug,
+    :scheme,
+    :port,
+    :ip,
+    :idle_timeout,
+    :max_body,
+    :header_limit,
+    :body_limit,
+    :http2,
+    :http2_options,
+    :thousand_island_options
+  ]
 
   @tls_options [
     :keyfile,
@@ -166,6 +182,8 @@ defmodule MuroPlug do
     :fail_if_no_peer_cert,
     :alpn_preferred_protocols
   ]
+
+  @known_options @options ++ @tls_options
 
   # http/limits.muro in muro_http. The emitted step folds these in, so a
   # header block past 16384 is already refused before the host can
@@ -204,6 +222,7 @@ defmodule MuroPlug do
   @doc "A child spec for a MuroPlug server."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) when is_list(opts) do
+    keyword_list!(opts)
     {id, opts} = Keyword.pop(opts, :id, __MODULE__)
 
     opts
@@ -219,6 +238,7 @@ defmodule MuroPlug do
 
   @doc false
   def thousand_island_options(opts) do
+    validate_options!(opts)
     scheme = scheme!(opts)
 
     plug =
@@ -245,6 +265,11 @@ defmodule MuroPlug do
       )
 
     ti = Keyword.get(opts, :thousand_island_options, [])
+
+    unless Keyword.keyword?(ti) do
+      raise ArgumentError,
+            "MuroPlug: invalid :thousand_island_options #{inspect(ti)}, expected a keyword list"
+    end
 
     transport =
       case Keyword.fetch(opts, :ip) do
@@ -273,13 +298,45 @@ defmodule MuroPlug do
     )
   end
 
+  defp keyword_list!(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "MuroPlug: expected a keyword list of options, got #{inspect(opts)}"
+    end
+
+    :ok
+  end
+
+  defp validate_options!(opts) do
+    keyword_list!(opts)
+
+    case Enum.uniq(Keyword.keys(opts)) -- @known_options do
+      [] ->
+        :ok
+
+      bad ->
+        expected =
+          if Keyword.get(opts, :scheme, :http) == :https do
+            "#{inspect(@options)} or TLS options #{inspect(@tls_options)}"
+          else
+            "#{inspect(@options)} (plus TLS options with scheme: :https)"
+          end
+
+        raise ArgumentError, "MuroPlug: unknown options #{inspect(bad)}, expected #{expected}"
+    end
+  end
+
   # nil when HTTP/2 is off, else the settings as a map.
   defp http2!(opts) do
     case Keyword.get(opts, :http2, true) do
       true ->
         h2 = Keyword.get(opts, :http2_options, [])
 
-        case Keyword.keys(h2) -- @http2_options do
+        unless Keyword.keyword?(h2) do
+          raise ArgumentError,
+                "MuroPlug: invalid :http2_options #{inspect(h2)}, expected a keyword list"
+        end
+
+        case Enum.uniq(Keyword.keys(h2)) -- @http2_options do
           [] ->
             :ok
 

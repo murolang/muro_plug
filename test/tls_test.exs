@@ -431,6 +431,65 @@ defmodule MuroPlug.TLSTest do
   describe "option errors" do
     defp opts!(opts), do: MuroPlug.thousand_island_options([plug: App] ++ opts)
 
+    test "unknown top-level options raise ArgumentError" do
+      for {opts, expected} <- [
+            {[port: 0, http_options: [compress: true]], ~r/unknown options \[:http_options\]/},
+            {[port: 0, startup_log: false], ~r/unknown options \[:startup_log\]/},
+            {[port: 0, bogus_option: 1], ~r/unknown options \[:bogus_option\]/},
+            {[port: 0, http_2_options: [], transport_options: []],
+             ~r/unknown options \[:http_2_options, :transport_options\]/},
+            {[port: 0, bogus: 1, bogus: 2], ~r/unknown options \[:bogus\],/}
+          ] do
+        assert_raise ArgumentError, expected, fn ->
+          MuroPlug.start_link([plug: App] ++ opts)
+        end
+
+        assert_raise ArgumentError, expected, fn ->
+          MuroPlug.child_spec([plug: App] ++ opts)
+        end
+      end
+
+      assert_raise ArgumentError,
+                   ~r/unknown options \[:bogus\].*TLS options/,
+                   fn ->
+                     opts!(TestCert.server_options() ++ [bogus: 1])
+                   end
+
+      # :id is accepted by child_spec/1, rejected by start_link/1.
+      assert %{id: :custom} = MuroPlug.child_spec(plug: App, port: 0, id: :custom)
+
+      assert_raise ArgumentError, ~r/unknown options \[:id\]/, fn ->
+        MuroPlug.start_link(plug: App, port: 0, id: :custom)
+      end
+
+      assert_raise ArgumentError, ~r/unknown options \[:bogus\]/, fn ->
+        MuroPlug.child_spec(plug: App, port: 0, id: :custom, bogus: 1)
+      end
+    end
+
+    test "duplicate valid options and non-keyword option lists" do
+      assert opts!(port: 0, port: 4000)[:port] == 0
+
+      assert opts!(http2_options: [max_fields: 64, max_fields: 128])[:handler_options].http2 ==
+               %{max_fields: 128, max_body: 8_000_000}
+
+      assert_raise ArgumentError, ~r/expected a keyword list/, fn ->
+        MuroPlug.start_link([:not_a_pair])
+      end
+
+      assert_raise ArgumentError, ~r/expected a keyword list/, fn ->
+        MuroPlug.child_spec([:not_a_pair])
+      end
+
+      assert_raise ArgumentError, ~r/invalid :http2_options :bad/, fn ->
+        opts!(http2_options: :bad)
+      end
+
+      assert_raise ArgumentError, ~r/invalid :thousand_island_options :bad/, fn ->
+        opts!(thousand_island_options: :bad)
+      end
+    end
+
     test "an invalid :scheme" do
       assert_raise ArgumentError, ~r/invalid :scheme :ftp/, fn -> opts!(scheme: :ftp) end
       assert_raise ArgumentError, ~r/invalid :scheme "https"/, fn -> opts!(scheme: "https") end
