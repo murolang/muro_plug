@@ -91,4 +91,26 @@ defmodule MuroPlug.PhoenixTest do
       MuroPlug.PhoenixAdapter.child_specs(Endpoint, https: [port: 0], otp_app: :muro_plug)
     end
   end
+
+  test "unknown options in :http or :https raise ArgumentError" do
+    assert_raise ArgumentError, ~r/unknown options \[:http_options\]/, fn ->
+      MuroPlug.PhoenixAdapter.child_specs(Endpoint,
+        http: [port: 0, http_options: [compress: true]],
+        otp_app: :muro_plug
+      )
+    end
+
+    assert_raise ArgumentError, ~r/unknown options \[:http_2_options, :startup_log\]/, fn ->
+      MuroPlug.PhoenixAdapter.child_specs(Endpoint,
+        https: [
+          port: 0,
+          certfile: MuroPlug.TestCert.certfile(),
+          keyfile: MuroPlug.TestCert.keyfile(),
+          http_2_options: [],
+          startup_log: false
+        ],
+        otp_app: :muro_plug
+      )
+    end
+  end
 end
