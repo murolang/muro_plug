@@ -33,7 +33,7 @@ defmodule MuroPlug.H2.Adapter do
   @behaviour Plug.Conn.Adapter
 
   alias MuroPlug.H2.Sem
-  alias MuroPlug.{HTTP, Telemetry}
+  alias MuroPlug.{Compress, HTTP, Telemetry}
   alias ThousandIsland.Socket
 
   defstruct [
@@ -42,6 +42,9 @@ defmodule MuroPlug.H2.Adapter do
     :socket,
     :peer,
     :sock,
+    compress: nil,
+    compressor: nil,
+    req_headers: [],
     method: "GET",
     head: false,
     body: :done,
@@ -73,6 +76,12 @@ defmodule MuroPlug.H2.Adapter do
   @impl true
   def send_resp(%__MODULE__{} = p, status, headers, body) do
     size = if is_binary(body), do: byte_size(body), else: IO.iodata_length(body)
+
+    {headers, body, size} =
+      if p.compress == nil,
+        do: {headers, body, size},
+        else: Compress.compress_resp(p.compress, p.req_headers, status, headers, body, size)
+
     bodyless = bodyless?(status)
     cl = if bodyless, do: nil, else: size
 
@@ -128,10 +137,23 @@ defmodule MuroPlug.H2.Adapter do
 
   @impl true
   def send_chunked(%__MODULE__{} = p, status, headers) do
+    {encoding, headers} =
+      case Compress.prepare_chunked(p.compress, p.req_headers, status, headers) do
+        {:ok, enc, headers} -> {enc, headers}
+        :none -> {nil, headers}
+      end
+
     case block(p, status, headers, nil) do
       {:ok, fields} ->
         end_stream = bodyless?(status) or p.head
-        deliver(p, {:headers_fields, fields, end_stream}, nil)
+
+        case deliver(p, {:headers_fields, fields, end_stream}, nil) do
+          {:ok, nil, %{ended: false} = p2} when encoding != nil ->
+            {:ok, nil, %{p2 | compressor: Compress.open_stream(encoding, p.compress)}}
+
+          other ->
+            other
+        end
 
       {:error, fault} ->
         refuse(p, fault)
@@ -141,19 +163,44 @@ defmodule MuroPlug.H2.Adapter do
   @impl true
   def chunk(%__MODULE__{ended: true}, _body), do: :ok
 
-  def chunk(%__MODULE__{} = p, body) do
+  def chunk(%__MODULE__{compressor: nil} = p, body) do
+    case IO.iodata_length(body) do
+      0 ->
+        {:ok, nil, p}
+
+      n ->
+        case call(p, nil, {body, false}) do
+          :ok ->
+            Telemetry.add_resp(n)
+            {:ok, nil, p}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+    end
+  end
+
+  def chunk(%__MODULE__{compressor: compressor} = p, body) do
     case IO.iodata_length(body) do
       0 ->
         {:ok, nil, p}
 
       _ ->
-        case call(p, nil, {body, false}) do
-          :ok ->
-            Telemetry.add_resp(IO.iodata_length(body))
-            {:ok, nil, p}
+        {wire_body, compressor} = Compress.stream_chunk(compressor, body)
 
-          {:error, reason} ->
-            {:error, reason}
+        case IO.iodata_length(wire_body) do
+          0 ->
+            {:ok, nil, %{p | compressor: compressor}}
+
+          n ->
+            case call(p, nil, {wire_body, false}) do
+              :ok ->
+                Telemetry.add_resp(n)
+                {:ok, nil, %{p | compressor: compressor}}
+
+              {:error, reason} ->
+                {:error, reason}
+            end
         end
     end
   end
@@ -170,8 +217,22 @@ defmodule MuroPlug.H2.Adapter do
 
   @doc false
   # The end of a response that was sent in chunks.
-  def finish_chunked(%__MODULE__{ended: true}), do: :ok
-  def finish_chunked(%__MODULE__{} = p), do: call(p, nil, {<<>>, true})
+  def finish_chunked(%__MODULE__{ended: true, compressor: c}), do: Compress.close_stream(c)
+  def finish_chunked(%__MODULE__{compressor: nil} = p), do: call(p, nil, {<<>>, true})
+
+  def finish_chunked(%__MODULE__{compressor: compressor} = p) do
+    tail = Compress.finish_stream(compressor)
+    tail_size = IO.iodata_length(tail)
+
+    case call(p, nil, {tail, true}) do
+      :ok ->
+        if tail_size > 0, do: Telemetry.add_resp(tail_size)
+        :ok
+
+      other ->
+        other
+    end
+  end
 
   @impl true
   def upgrade(%__MODULE__{}, _protocol, _opts), do: {:error, :not_supported}

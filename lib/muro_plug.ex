@@ -88,6 +88,40 @@ defmodule MuroPlug do
       for every emit target to share that decision.
     * `:idle_timeout` — the book's idle budget in milliseconds, and
       the Thousand Island read timeout. Defaults to `60_000`.
+    * `:compress` — HTTP response compression (`false` by default).
+      `true` or a keyword list enables RFC 9110 `Content-Encoding`
+      negotiation from the request's `accept-encoding` header(s) for
+      both HTTP/1.1 and HTTP/2 (`send_resp/4` and `send_chunked/3`),
+      setting `content-encoding` and `vary: accept-encoding` (merging
+      with an existing `vary` header without duplicating it). Responses
+      that already set `content-encoding` or `content-range`, carry
+      `cache-control: no-transform` or a strong `etag` (without the
+      case-sensitive `W/` weak prefix), use bodyless or `206` statuses,
+      use `send_file/6`, match an incompressible media type, or are
+      shorter than `:threshold` (for `send_resp/4`) are left
+      uncompressed. Sub-options (invalid keys or values raise
+      `ArgumentError`):
+      * `:encodings` — preference-ordered list of encodings from
+        `["zstd", "gzip", "x-gzip", "deflate"]` (default: all four, or
+        without `"zstd"` if `:zstd` is unavailable).
+      * `:threshold` — minimum uncompressed byte size for `send_resp/4`
+        compression (default `300`; empty bodies are never compressed).
+      * `:chunked` — whether to compress `send_chunked/3` responses,
+        flushing each chunk as it is written (default `true`; on OTP
+        releases without `:zstd.flush/1`, chunked negotiation skips
+        `"zstd"`).
+      * `:incompressible_content_types` — list of `"type/subtype"` or
+        `"type/*"` media types never compressed (defaults to pre-compressed
+        image/audio/video/font/archive formats, `application/pdf`,
+        `application/octet-stream`, and `text/event-stream`; pass `[]`
+        to compress every content type).
+      * `:deflate_options` — `:zlib` keyword options for `gzip`,
+        `x-gzip`, and `deflate`: `:level` (`:none`, `:default`,
+        `:best_speed`, `:best_compression`, or `0..9`), `:mem_level`
+        (`1..9`), `:strategy` (`:default`, `:filtered`, `:huffman_only`,
+        `:rle`, `:fixed`), and `:window_bits` (`9..15`).
+      * `:zstd_options` — `:zstd` keyword options: `:level` (`-7..22`,
+        default `3`).
     * `:http2` — serve HTTP/2. Defaults to `true`: over `:https` it is
       negotiated with ALPN `"h2"`, and over `:http` a connection that
       starts with the HTTP/2 preface is h2c with prior knowledge
@@ -158,6 +192,7 @@ defmodule MuroPlug do
     :max_body,
     :header_limit,
     :body_limit,
+    :compress,
     :http2,
     :http2_options,
     :thousand_island_options
@@ -279,6 +314,7 @@ defmodule MuroPlug do
         :error -> Keyword.get(ti, :transport_options, [])
       end
 
+    compress = MuroPlug.Compress.validate!(Keyword.get(opts, :compress, false))
     http2 = http2!(opts)
     {module, transport, port} = transport(scheme, opts, transport, http2 != nil)
 
@@ -295,6 +331,7 @@ defmodule MuroPlug do
         idle_timeout: idle,
         header_limit: header_limit,
         body_limit: body_limit,
+        compress: compress,
         http2: http2 && Map.put(http2, :max_body, max_body)
       }
     )

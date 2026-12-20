@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+* Add opt-in HTTP response compression (`:compress`, `false` by default)
+  for HTTP/1.1 and HTTP/2 (`MuroPlug.Compress`): negotiates `zstd`,
+  `gzip`, `x-gzip`, and `deflate` from `accept-encoding` per RFC 9110
+  §12.5.3, compresses eligible `send_resp/4` and streaming
+  `send_chunked/3` responses (flushing each chunk via `:zlib` `:sync`
+  or OTP 29 `:zstd.flush/1`), sets `content-encoding` and merges
+  `vary: accept-encoding`, skips responses with existing
+  `content-encoding`, `content-range`, `cache-control: no-transform`,
+  strong `etag`, `1xx`/`204`/`206`/`304`, `send_file/6`, incompressible
+  media types (including `text/event-stream`), or bodies below
+  `:threshold` (default `300`), and validates `:encodings`,
+  `:threshold`, `:chunked`, `:incompressible_content_types`,
+  `:deflate_options`, and `:zstd_options` with `ArgumentError`.
 * Drain in-flight HTTP/2 streams on orderly server shutdown instead of
   cutting them off: `MuroPlug.H2.Connection.drain/1` queues `GOAWAY`
   (`NO_ERROR`) with the highest accepted stream id and refuses new

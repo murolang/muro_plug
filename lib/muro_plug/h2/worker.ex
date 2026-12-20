@@ -26,15 +26,30 @@ defmodule MuroPlug.H2.Worker do
           binary(),
           :inet.port_number(),
           integer(),
-          binary()
+          binary(),
+          MuroPlug.Compress.t() | nil
         ) :: Plug.Conn.t()
-  def open(req, session, socket, peer, sock, scheme_atom, host, port, date_sec, date) do
+  def open(
+        req,
+        session,
+        socket,
+        peer,
+        sock,
+        scheme_atom,
+        host,
+        port,
+        date_sec,
+        date,
+        compress \\ nil
+      ) do
     payload = %Adapter{
       session: session,
       sid: req.sid,
       socket: socket,
       peer: peer,
       sock: sock,
+      compress: compress,
+      req_headers: if(compress != nil, do: req.headers, else: []),
       method: req.method,
       head: req.method == "HEAD",
       body: if(req.end_stream, do: :done, else: :open),
