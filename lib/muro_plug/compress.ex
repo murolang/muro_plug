@@ -63,6 +63,7 @@ defmodule MuroPlug.Compress do
   ]
 
   defstruct encodings: [],
+            chunked_encodings: [],
             threshold: @default_threshold,
             chunked: true,
             incompressible_exact: MapSet.new(),
@@ -74,6 +75,7 @@ defmodule MuroPlug.Compress do
 
   @type t :: %__MODULE__{
           encodings: [String.t()],
+          chunked_encodings: [String.t()],
           threshold: non_neg_integer(),
           chunked: boolean(),
           incompressible_exact: MapSet.t(String.t()),
@@ -126,8 +128,18 @@ defmodule MuroPlug.Compress do
     deflate = validate_deflate!(Keyword.get(opts, :deflate_options, []))
     zstd = validate_zstd!(Keyword.get(opts, :zstd_options, []))
 
+    chunked_encodings =
+      if chunked do
+        if zstd_flush_available?(),
+          do: encodings,
+          else: Enum.reject(encodings, &(&1 == "zstd"))
+      else
+        []
+      end
+
     %__MODULE__{
       encodings: encodings,
+      chunked_encodings: chunked_encodings,
       threshold: threshold,
       chunked: chunked,
       incompressible_exact: exact,
@@ -158,6 +170,12 @@ defmodule MuroPlug.Compress do
 
   defp zstd_flush_available?,
     do: zstd_available?() and function_exported?(:zstd, :flush, 1)
+
+  defp validate_encodings!([]) do
+    raise ArgumentError,
+          "MuroPlug: :compress :encodings must be a non-empty list of strings in #{inspect(default_encodings())}, " <>
+            "got []"
+  end
 
   defp validate_encodings!(list) when is_list(list) do
     supported = default_encodings()
@@ -340,9 +358,15 @@ defmodule MuroPlug.Compress do
   ## Buffered responses (`send_resp/4`)
 
   @doc """
-  Compress a buffered response when eligible. Returns `{headers, body, size}`
-  with `content-encoding` and `vary: accept-encoding` added when compressed,
-  or the original `{headers, body, size}` unchanged when skipped.
+  Compress a buffered response when eligible. Returns `{headers, body, size}`:
+
+    * when eligible and a client encoding matches (and `head?` is false),
+      compresses `body` and adds `content-encoding` and `vary: accept-encoding`;
+    * when eligible for compression but left uncompressed (no matching
+      `accept-encoding` or `HEAD`), ensures `vary: accept-encoding` per
+      RFC 9110 §12.5.5 without spending CPU compressing a discarded body;
+    * when ineligible (or compression is off), returns `{headers, body, size}`
+      unchanged.
   """
   @spec compress_resp(
           t() | nil,
@@ -350,9 +374,10 @@ defmodule MuroPlug.Compress do
           pos_integer(),
           [{binary(), binary()}],
           iodata(),
-          non_neg_integer()
+          non_neg_integer(),
+          boolean()
         ) :: {[{binary(), binary()}], iodata(), non_neg_integer()}
-  def compress_resp(nil, _req_headers, _status, headers, body, size),
+  def compress_resp(nil, _req_headers, _status, headers, body, size, _head?),
     do: {headers, body, size}
 
   def compress_resp(
@@ -361,20 +386,22 @@ defmodule MuroPlug.Compress do
         status,
         headers,
         body,
-        size
+        size,
+        head?
       ) do
-    if size > 0 and size >= threshold and eligible_status?(status) do
-      case negotiate(req_headers, cfg, false) do
-        nil ->
-          {headers, body, size}
+    if size > 0 and size >= threshold and eligible_status?(status) and
+         eligible_headers?(headers, cfg) do
+      if head? do
+        {ensure_vary_accept_encoding(headers), body, size}
+      else
+        case negotiate(req_headers, cfg, false) do
+          nil ->
+            {ensure_vary_accept_encoding(headers), body, size}
 
-        encoding ->
-          if eligible_headers?(headers, cfg) do
+          encoding ->
             compressed = encode(body, encoding, cfg)
             {put_headers(headers, encoding), compressed, byte_size(compressed)}
-          else
-            {headers, body, size}
-          end
+        end
       end
     else
       {headers, body, size}
@@ -384,31 +411,45 @@ defmodule MuroPlug.Compress do
   ## Chunked / streaming responses (`send_chunked/3` + `chunk/2`)
 
   @doc """
-  Decide whether a chunked response should be compressed. Returns
-  `{:ok, encoding, headers}` (with `content-encoding` and
-  `vary: accept-encoding` applied) or `:none`.
+  Decide whether a chunked response should be compressed:
+
+    * `{:compress, encoding, headers}` — compress chunks with `encoding`
+      (`content-encoding` and `vary: accept-encoding` added);
+    * `{:vary, headers}` — eligible for compression, left uncompressed
+      (no matching `accept-encoding` or `HEAD`), with `vary: accept-encoding`
+      added per RFC 9110 §12.5.5;
+    * `:none` — ineligible or chunked compression disabled.
   """
   @spec prepare_chunked(
           t() | nil,
           [{binary(), binary()}],
           pos_integer(),
-          [{binary(), binary()}]
-        ) :: {:ok, String.t(), [{binary(), binary()}]} | :none
-  def prepare_chunked(nil, _req_headers, _status, _headers), do: :none
-  def prepare_chunked(%__MODULE__{chunked: false}, _req_headers, _status, _headers), do: :none
+          [{binary(), binary()}],
+          boolean()
+        ) ::
+          {:compress, String.t(), [{binary(), binary()}]}
+          | {:vary, [{binary(), binary()}]}
+          | :none
+  def prepare_chunked(nil, _req_headers, _status, _headers, _head?), do: :none
 
-  def prepare_chunked(%__MODULE__{} = cfg, req_headers, status, headers) do
-    if eligible_status?(status) do
-      case negotiate(req_headers, cfg, true) do
-        nil ->
-          :none
+  def prepare_chunked(
+        %__MODULE__{chunked_encodings: []},
+        _req_headers,
+        _status,
+        _headers,
+        _head?
+      ),
+      do: :none
 
-        encoding ->
-          if eligible_headers?(headers, cfg) do
-            {:ok, encoding, put_headers(headers, encoding)}
-          else
-            :none
-          end
+  def prepare_chunked(%__MODULE__{} = cfg, req_headers, status, headers, head?) do
+    if eligible_status?(status) and eligible_headers?(headers, cfg) do
+      if head? do
+        {:vary, ensure_vary_accept_encoding(headers)}
+      else
+        case negotiate(req_headers, cfg, true) do
+          nil -> {:vary, ensure_vary_accept_encoding(headers)}
+          encoding -> {:compress, encoding, put_headers(headers, encoding)}
+        end
       end
     else
       :none
@@ -439,9 +480,18 @@ defmodule MuroPlug.Compress do
   def stream_chunk({:zlib, z} = s, data), do: {:zlib.deflate(z, data, :sync), s}
 
   def stream_chunk({:zstd, ctx} = s, data) do
-    {:continue, out1} = :zstd.stream(ctx, data)
-    {:continue, out2} = :zstd.flush(ctx)
-    {[out1, out2], s}
+    chunks = zstd_stream(ctx, data, [])
+    {:continue, flushed} = :zstd.flush(ctx)
+    {:lists.reverse([flushed | chunks]), s}
+  end
+
+  # `:zstd.stream/2` returns `{:continue, remainder, output}` whenever `data`
+  # exceeds one internal output buffer; loop until the entire chunk is consumed.
+  defp zstd_stream(ctx, data, acc) do
+    case :zstd.stream(ctx, data) do
+      {:continue, out} -> [out | acc]
+      {:continue, rest, out} -> zstd_stream(ctx, rest, [out | acc])
+    end
   end
 
   @doc "Finish a streaming compressor, returning final trailer bytes and closing the handle."
@@ -451,6 +501,8 @@ defmodule MuroPlug.Compress do
   def finish_stream({:zlib, z} = s) do
     try do
       :zlib.deflate(z, <<>>, :finish)
+    rescue
+      ArgumentError -> <<>>
     after
       close_stream(s)
     end
@@ -460,6 +512,8 @@ defmodule MuroPlug.Compress do
     try do
       {:done, tail} = :zstd.finish(ctx, <<>>)
       tail
+    rescue
+      ArgumentError -> <<>>
     after
       close_stream(s)
     end
@@ -490,20 +544,16 @@ defmodule MuroPlug.Compress do
   according to RFC 9110 §12.5.3, or `nil` when no compression encoding matches.
   """
   @spec negotiate([{binary(), binary()}], t(), boolean()) :: String.t() | nil
-  def negotiate(req_headers, %__MODULE__{encodings: encodings}, chunked? \\ false) do
-    case parse_accept_encoding(req_headers) do
-      nil ->
-        nil
+  def negotiate(req_headers, %__MODULE__{} = cfg, chunked? \\ false) do
+    candidates = if chunked?, do: cfg.chunked_encodings, else: cfg.encodings
 
-      weights ->
-        candidates =
-          if chunked? and not zstd_flush_available?() do
-            Enum.reject(encodings, &(&1 == "zstd"))
-          else
-            encodings
-          end
-
-        pick_encoding(candidates, weights)
+    if candidates == [] do
+      nil
+    else
+      case parse_accept_encoding(req_headers) do
+        nil -> nil
+        weights -> pick_encoding(candidates, weights)
+      end
     end
   end
 
@@ -673,6 +723,15 @@ defmodule MuroPlug.Compress do
         false
 
       "content-range" ->
+        false
+
+      "content-digest" ->
+        false
+
+      "repr-digest" ->
+        false
+
+      "content-md5" ->
         false
 
       "cache-control" ->

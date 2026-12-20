@@ -48,9 +48,26 @@ defmodule MuroPlug.Adapter do
 
   @sent_key {__MODULE__, :sent}
   @body_error_key {__MODULE__, :body_error}
+  @compressor_key {__MODULE__, :compressor}
 
   @doc false
   def sent_key, do: @sent_key
+
+  @doc false
+  def close_compressor do
+    case :erlang.erase(@compressor_key) do
+      :undefined -> :ok
+      compressor -> Compress.close_stream(compressor)
+    end
+  end
+
+  @doc false
+  def take_compressor do
+    case :erlang.erase(@compressor_key) do
+      :undefined -> nil
+      compressor -> compressor
+    end
+  end
 
   @doc false
   # How a streamed request body failed during this request, if it did:
@@ -74,7 +91,7 @@ defmodule MuroPlug.Adapter do
     {headers, body, size} =
       if p.compress == nil,
         do: {headers, body, size},
-        else: Compress.compress_resp(p.compress, p.headers, status, headers, body, size)
+        else: Compress.compress_resp(p.compress, p.headers, status, headers, body, size, p.head)
 
     {close?, has_date?, has_conn?} = scan_resp_headers(headers, false, false, false)
     {:out, _, _, _, _, _, _, _, _, _, _, keep, _, _, _, _} = out = hand(p, status, close?, 0)
@@ -160,8 +177,9 @@ defmodule MuroPlug.Adapter do
   @impl true
   def send_chunked(%__MODULE__{} = p, status, headers) do
     {encoding, headers} =
-      case Compress.prepare_chunked(p.compress, p.headers, status, headers) do
-        {:ok, enc, headers} -> {enc, headers}
+      case Compress.prepare_chunked(p.compress, p.headers, status, headers, p.head) do
+        {:compress, enc, headers} -> {enc, headers}
+        {:vary, headers} -> {nil, headers}
         :none -> {nil, headers}
       end
 
@@ -184,9 +202,13 @@ defmodule MuroPlug.Adapter do
     case Socket.send(p.socket, head) do
       :ok ->
         compressor =
-          if encoding != nil and not p.head and not bodyless?(status),
-            do: Compress.open_stream(encoding, p.compress),
-            else: nil
+          if encoding != nil do
+            c = Compress.open_stream(encoding, p.compress)
+            :erlang.put(@compressor_key, c)
+            c
+          else
+            nil
+          end
 
         {:ok, nil, %{p | resp: {:chunked, out, 0, compressor}}}
 
@@ -227,6 +249,7 @@ defmodule MuroPlug.Adapter do
               {:ok, nil, %{p | resp: {:chunked, out, resp_bytes + wire_size, compressor}}}
 
             {:error, reason} ->
+              if compressor != nil, do: close_compressor()
               {:error, reason}
           end
         end

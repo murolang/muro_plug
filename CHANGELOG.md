@@ -7,12 +7,15 @@
   `gzip`, `x-gzip`, and `deflate` from `accept-encoding` per RFC 9110
   §12.5.3, compresses eligible `send_resp/4` and streaming
   `send_chunked/3` responses (flushing each chunk via `:zlib` `:sync`
-  or OTP 29 `:zstd.flush/1`), sets `content-encoding` and merges
-  `vary: accept-encoding`, skips responses with existing
-  `content-encoding`, `content-range`, `cache-control: no-transform`,
-  strong `etag`, `1xx`/`204`/`206`/`304`, `send_file/6`, incompressible
-  media types (including `text/event-stream`), or bodies below
-  `:threshold` (default `300`), and validates `:encodings`,
+  or OTP 29 `:zstd.flush/1`), sets `content-encoding` when compressed
+  and merges `vary: accept-encoding` on every eligible response
+  (including uncompressed ones per RFC 9110 §12.5.5), skips compressing
+  `HEAD` responses, `send_file/6`, responses carrying `content-encoding`,
+  `content-range`, `content-digest`, `repr-digest`, `content-md5`,
+  `cache-control: no-transform`, strong `etag` (weak `W/` ETags remain
+  eligible), `1xx`/`204`/`206`/`304`, incompressible media types
+  (including `text/event-stream`), or `send_resp/4` bodies below
+  `:threshold` (default `300`), and validates `:encodings` (non-empty),
   `:threshold`, `:chunked`, `:incompressible_content_types`,
   `:deflate_options`, and `:zstd_options` with `ArgumentError`.
 * Drain in-flight HTTP/2 streams on orderly server shutdown instead of

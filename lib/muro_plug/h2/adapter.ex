@@ -80,7 +80,8 @@ defmodule MuroPlug.H2.Adapter do
     {headers, body, size} =
       if p.compress == nil,
         do: {headers, body, size},
-        else: Compress.compress_resp(p.compress, p.req_headers, status, headers, body, size)
+        else:
+          Compress.compress_resp(p.compress, p.req_headers, status, headers, body, size, p.head)
 
     bodyless = bodyless?(status)
     cl = if bodyless, do: nil, else: size
@@ -138,8 +139,9 @@ defmodule MuroPlug.H2.Adapter do
   @impl true
   def send_chunked(%__MODULE__{} = p, status, headers) do
     {encoding, headers} =
-      case Compress.prepare_chunked(p.compress, p.req_headers, status, headers) do
-        {:ok, enc, headers} -> {enc, headers}
+      case Compress.prepare_chunked(p.compress, p.req_headers, status, headers, p.head) do
+        {:compress, enc, headers} -> {enc, headers}
+        {:vary, headers} -> {nil, headers}
         :none -> {nil, headers}
       end
 
@@ -199,6 +201,7 @@ defmodule MuroPlug.H2.Adapter do
                 {:ok, nil, %{p | compressor: compressor}}
 
               {:error, reason} ->
+                Compress.close_stream(compressor)
                 {:error, reason}
             end
         end

@@ -119,30 +119,45 @@ HTTP response compression is off by default (`compress: false`). Pass
 
 * Negotiates against the request's `accept-encoding` header(s)
   (honoring q-values, wildcards, explicit `q=0` exclusions, and
-  explicit `identity` preferences) using the server preference order in
-  `:encodings` (default `["zstd", "gzip", "x-gzip", "deflate"]` when
-  `:zstd` is available).
+  explicit `identity` preferences) using the non-empty server
+  preference order in `:encodings` (default
+  `["zstd", "gzip", "x-gzip", "deflate"]` when `:zstd` is available).
 * Compresses eligible `send_resp/4` bodies at or above `:threshold`
   (default `300` bytes; empty bodies are never compressed) and
   `send_chunked/3` streams when `:chunked` is `true` (the default;
   each `chunk/2` flushes immediately via `:zlib` `:sync` or OTP 29
-  `:zstd.flush/1`). `send_file/6` is left uncompressed so zero-copy
-  `sendfile` and `content-length` stay intact (use `Plug.Static` with
-  pre-compressed files for static assets).
-* Sets `content-encoding` and ensures `vary: accept-encoding` (merging
-  into an existing `vary` header without duplicating `accept-encoding`
-  or overriding `*`).
-* Skips responses that already set `content-encoding` or
-  `content-range`, carry `cache-control: no-transform` or a strong
-  `etag` (weak `W/` ETags are still compressed), return `1xx`/`204`/
-  `206`/`304`, or match `:incompressible_content_types` (defaults to
-  pre-compressed media/archive/font formats, `application/pdf`,
-  `application/octet-stream`, and `text/event-stream`; pass `[]` to
-  compress all types).
+  `:zstd.flush/1`). `:threshold` does not apply to `send_chunked/3`,
+  so streams of many tiny chunks can grow on the wire from per-chunk
+  flush overhead; set `chunked: false` if needed. `send_file/6` is
+  left uncompressed so zero-copy `sendfile` and `content-length` stay
+  intact (use `Plug.Static` with pre-compressed files for static
+  assets). `HEAD` responses are also not compressed (avoiding
+  compressing and discarding bodies; `content-length` reflects the
+  uncompressed body without `content-encoding`).
+* Sets `content-encoding` when compressed, and ensures
+  `vary: accept-encoding` on every eligible response — including
+  uncompressed responses when the client did not send a matching
+  `accept-encoding` or sent `HEAD` (RFC 9110 §12.5.5), merging into an
+  existing `vary` header without duplicating `accept-encoding` or
+  overriding `*`.
+* Skips responses (leaving headers untouched) that already set
+  `content-encoding`, `content-range`, `content-digest`,
+  `repr-digest`, or `content-md5`, carry `cache-control: no-transform`
+  or a strong `etag` (strong ETags disable compression rather than
+  being rewritten; emit a weak `W/` ETag to allow compression), return
+  `1xx`/`204`/`206`/`304`, or match `:incompressible_content_types`
+  (defaults to pre-compressed media/archive/font formats,
+  `application/pdf`, `application/octet-stream`, and
+  `text/event-stream`; pass `[]` to compress all types).
 * Tuning options: `:deflate_options` (`:level`, `:mem_level`,
   `:strategy`, `:window_bits` `9..15`) and `:zstd_options` (`:level`
   `-7..22`, default `3`). Request telemetry `:resp_body_bytes` reports
-  the compressed payload octets written on the wire (`0` for `HEAD`).
+  the payload octets written on the wire (`0` for `HEAD`).
+* Security note (BREACH): compressing TLS responses that combine
+  attacker-controlled input with secrets (such as CSRF tokens) can
+  expose those secrets via response length side-channels; leave
+  `:compress` disabled or set `cache-control: no-transform` on
+  sensitive endpoints.
 
 ## WebSockets
 

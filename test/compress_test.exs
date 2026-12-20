@@ -24,6 +24,30 @@ defmodule MuroPlug.CompressTest do
           |> put_resp_content_type("text/plain")
           |> send_resp(200, payload)
 
+        "/with-cl" ->
+          conn
+          |> put_resp_content_type("text/plain")
+          |> put_resp_header("content-length", Integer.to_string(byte_size(payload)))
+          |> send_resp(200, payload)
+
+        "/content-digest" ->
+          conn
+          |> put_resp_content_type("text/plain")
+          |> put_resp_header("content-digest", "sha-256=:deadbeef:")
+          |> send_resp(200, payload)
+
+        "/repr-digest" ->
+          conn
+          |> put_resp_content_type("text/plain")
+          |> put_resp_header("repr-digest", "sha-256=:deadbeef:")
+          |> send_resp(200, payload)
+
+        "/content-md5" ->
+          conn
+          |> put_resp_content_type("text/plain")
+          |> put_resp_header("content-md5", "Q2hlY2sgSW50ZWdyaXR5IQ==")
+          |> send_resp(200, payload)
+
         "/large" ->
           conn
           |> put_resp_content_type("text/plain")
@@ -165,8 +189,53 @@ defmodule MuroPlug.CompressTest do
               conn
           end
 
+        "/chunked-big" ->
+          conn =
+            conn
+            |> put_resp_content_type("text/plain")
+            |> send_chunked(200)
+
+          {:ok, conn} = chunk(conn, Keyword.fetch!(opts, :big_chunk))
+          {:ok, conn} = chunk(conn, "trailing-chunk")
+          conn
+
+        "/chunked-raise" ->
+          conn =
+            conn
+            |> put_resp_content_type("text/plain")
+            |> send_chunked(200)
+
+          {:ok, _conn} = chunk(conn, "before-raise")
+          raise "chunk boom"
+
+        "/chunked-catch-error" ->
+          conn =
+            conn
+            |> put_resp_content_type("text/plain")
+            |> send_chunked(200)
+
+          {:ok, conn} = chunk(conn, "first")
+          send(Keyword.fetch!(opts, :test), {:chunk_started, self()})
+
+          receive do
+            :continue ->
+              case write_until_error(conn, String.duplicate("x", 65_536), 64) do
+                {:ok, conn} -> conn
+                {:error, conn} -> conn
+              end
+          end
+
         _ ->
           send_resp(conn, 404, "not found")
+      end
+    end
+
+    defp write_until_error(conn, _data, 0), do: {:ok, conn}
+
+    defp write_until_error(conn, data, n) do
+      case chunk(conn, data) do
+        {:ok, conn} -> write_until_error(conn, data, n - 1)
+        {:error, _reason} -> {:error, conn}
       end
     end
   end
@@ -178,6 +247,7 @@ defmodule MuroPlug.CompressTest do
       defaults = Compress.validate!(true)
       assert %Compress{} = defaults
       assert defaults.encodings == ["zstd", "gzip", "x-gzip", "deflate"]
+      assert defaults.chunked_encodings == ["zstd", "gzip", "x-gzip", "deflate"]
       assert defaults.threshold == 300
       assert defaults.chunked == true
       assert defaults.default_deflate? == true
@@ -194,6 +264,7 @@ defmodule MuroPlug.CompressTest do
         )
 
       assert custom.encodings == ["gzip", "deflate"]
+      assert custom.chunked_encodings == []
       assert custom.threshold == 0
       assert custom.chunked == false
       assert MapSet.member?(custom.incompressible_exact, "image/png")
@@ -212,6 +283,7 @@ defmodule MuroPlug.CompressTest do
         {[1, 2], ~r/invalid :compress/},
         {[bogus: true], ~r/unknown :compress options \[:bogus\]/},
         {[encodings: :gzip], ~r/:encodings must be a list/},
+        {[encodings: []], ~r/:encodings must be a non-empty list/},
         {[encodings: [:gzip]], ~r/:encodings entries must be strings/},
         {[encodings: ["br"]], ~r/unsupported :compress encoding "br"/},
         {[threshold: -1], ~r/:threshold must be a non-negative integer/},
@@ -339,6 +411,20 @@ defmodule MuroPlug.CompressTest do
     end
   end
 
+  describe "Compress streaming encoders" do
+    test "zstd stream_chunk loops on multi-buffer (> 512 KB) mixed random and text input" do
+      cfg = Compress.validate!(true)
+      big = mixed_large_chunk()
+
+      stream = Compress.open_stream("zstd", cfg)
+      {chunk1, stream} = Compress.stream_chunk(stream, big)
+      {chunk2, stream} = Compress.stream_chunk(stream, "tail-text")
+      tail = Compress.finish_stream(stream)
+
+      assert decompress_zstd(IO.iodata_to_binary([chunk1, chunk2, tail])) == big <> "tail-text"
+    end
+  end
+
   describe "HTTP/1.1 response compression" do
     test "compression is off by default" do
       port = start_server(compress: false)
@@ -458,14 +544,33 @@ defmodule MuroPlug.CompressTest do
       port = start_server(compress: true, file: file)
       s = connect(port)
 
-      # No accept-encoding -> uncompressed, no vary
+      # No accept-encoding on eligible response -> uncompressed, but Vary: accept-encoding is set (RFC 9110 §12.5.5)
       :ok = :gen_tcp.send(s, "GET /text HTTP/1.1\r\nHost: localhost\r\n\r\n")
       {:ok, r, ""} = read(s)
       assert r.body == @payload
       refute header(r, "content-encoding")
-      refute header(r, "vary")
+      assert header(r, "vary") == "accept-encoding"
 
-      # Below default 300-byte threshold -> uncompressed
+      # accept-encoding: identity on eligible response -> uncompressed with Vary: accept-encoding
+      :ok =
+        :gen_tcp.send(
+          s,
+          "GET /text HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity\r\n\r\n"
+        )
+
+      {:ok, r, ""} = read(s)
+      assert r.body == @payload
+      refute header(r, "content-encoding")
+      assert header(r, "vary") == "accept-encoding"
+
+      # Existing Vary merged even when uncompressed on eligible response
+      :ok = :gen_tcp.send(s, "GET /vary-origin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      {:ok, r, ""} = read(s)
+      assert r.body == @payload
+      refute header(r, "content-encoding")
+      assert header(r, "vary") == "Origin, accept-encoding"
+
+      # Below default 300-byte threshold -> uncompressed and no Vary
       :ok =
         :gen_tcp.send(
           s,
@@ -475,6 +580,35 @@ defmodule MuroPlug.CompressTest do
       {:ok, r, ""} = read(s)
       assert r.body == "tiny"
       refute header(r, "content-encoding")
+      refute header(r, "vary")
+
+      # Plug-set content-length is dropped and recomputed to the compressed byte length
+      :ok =
+        :gen_tcp.send(
+          s,
+          "GET /with-cl HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n"
+        )
+
+      {:ok, r, ""} = read(s)
+      assert header(r, "content-encoding") == "gzip"
+      assert header(r, "vary") == "accept-encoding"
+      assert header(r, "content-length") == Integer.to_string(byte_size(r.body))
+      assert byte_size(r.body) < byte_size(@payload)
+      assert :zlib.gunzip(r.body) == @payload
+
+      # Checksum/digest headers skip compression and leave Vary untouched
+      for path <- ["/content-digest", "/repr-digest", "/content-md5"] do
+        :ok =
+          :gen_tcp.send(
+            s,
+            "GET #{path} HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n"
+          )
+
+        {:ok, r, ""} = read(s)
+        refute header(r, "content-encoding")
+        refute header(r, "vary")
+        assert r.body == @payload
+      end
 
       # Existing content-encoding -> untouched
       for {path, ce} <- [{"/encoded", "br"}, {"/encoded-identity", "identity"}] do
@@ -621,7 +755,7 @@ defmodule MuroPlug.CompressTest do
       :gen_tcp.close(s)
     end
 
-    test "HEAD sends compressed headers and content-length with no body" do
+    test "HEAD skips compression on send_resp and send_chunked while preserving Vary" do
       {port, plug} = start_server_with_telemetry(compress: true)
       s = connect(port)
 
@@ -633,16 +767,16 @@ defmodule MuroPlug.CompressTest do
 
       {:ok, r, ""} = read(s, <<>>, head: true)
       assert r.status == 200
-      assert header(r, "content-encoding") == "gzip"
+      refute header(r, "content-encoding")
       assert header(r, "vary") == "accept-encoding"
-      assert header(r, "content-length") == Integer.to_string(byte_size(:zlib.gzip(@payload)))
+      assert header(r, "content-length") == Integer.to_string(byte_size(@payload))
       assert r.body == ""
 
       {meas, meta} = await_span(plug)
       assert meta.status == 200
       assert meas.resp_body_bytes == 0
 
-      # HEAD on send_chunked also emits compressed headers without writing a body
+      # HEAD on send_chunked skips compression and opens no compressor, while keeping Vary
       :ok =
         :gen_tcp.send(
           s,
@@ -651,7 +785,7 @@ defmodule MuroPlug.CompressTest do
 
       {:ok, r2, ""} = read(s, <<>>, head: true)
       assert r2.status == 200
-      assert header(r2, "content-encoding") == "gzip"
+      refute header(r2, "content-encoding")
       assert header(r2, "vary") == "accept-encoding"
       assert r2.body == ""
 
@@ -706,6 +840,17 @@ defmodule MuroPlug.CompressTest do
         :gen_tcp.close(s)
       end
 
+      # Uncompressed eligible chunked response (no accept-encoding) still sets Vary
+      s = connect(port)
+      :ok = :gen_tcp.send(s, "GET /chunked HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      {:ok, r_uncomp, ""} = read(s)
+      assert r_uncomp.status == 200
+      refute header(r_uncomp, "content-encoding")
+      assert header(r_uncomp, "vary") == "accept-encoding"
+      assert r_uncomp.body == expected
+      _ = await_span(plug)
+      :gen_tcp.close(s)
+
       # HTTP/1.0 close-delimited chunked response compresses cleanly to EOF
       s = connect(port)
 
@@ -721,6 +866,60 @@ defmodule MuroPlug.CompressTest do
       assert header(r, "vary") == "accept-encoding"
       assert :zlib.gunzip(r.body) == expected
       :gen_tcp.close(s)
+    end
+
+    test "compresses large (> 512 KB) mixed random and text chunk over HTTP/1.1 with zstd and gzip" do
+      big = mixed_large_chunk()
+      port = start_server(compress: true, big_chunk: big)
+
+      for {ae, decode} <- [{"zstd", &decompress_zstd/1}, {"gzip", &:zlib.gunzip/1}] do
+        s = connect(port)
+
+        :ok =
+          :gen_tcp.send(
+            s,
+            "GET /chunked-big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: #{ae}\r\n\r\n"
+          )
+
+        {:ok, r, ""} = read(s)
+        assert r.status == 200
+        assert header(r, "content-encoding") == ae
+        assert header(r, "vary") == "accept-encoding"
+        assert decode.(r.body) == big <> "trailing-chunk"
+        :gen_tcp.close(s)
+      end
+    end
+
+    test "HTTP/1.1 closes chunked compressor cleanly on Plug raise and mid-stream disconnect" do
+      port = start_server(compress: true)
+
+      # Plug raises mid-chunked stream
+      s1 = connect(port)
+
+      :ok =
+        :gen_tcp.send(
+          s1,
+          "GET /chunked-raise HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: zstd\r\n\r\n"
+        )
+
+      # Server closes connection after raising mid-stream
+      assert drain_closed?(s1, 2_000)
+      :gen_tcp.close(s1)
+
+      # Client disconnects mid-chunked stream and Plug catches chunk/2 error and returns conn
+      s2 = connect(port)
+
+      :ok =
+        :gen_tcp.send(
+          s2,
+          "GET /chunked-catch-error HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n"
+        )
+
+      assert_receive {:chunk_started, handler_pid}, 2_000
+      mon = Process.monitor(handler_pid)
+      :gen_tcp.close(s2)
+      send(handler_pid, :continue)
+      assert_receive {:DOWN, ^mon, :process, ^handler_pid, _reason}, 2_000
     end
 
     test "send_chunked flushes each compressed chunk immediately over HTTP/1.1 (gzip and zstd)" do
@@ -764,6 +963,7 @@ defmodule MuroPlug.CompressTest do
 
       {:ok, r1, ""} = read(s)
       refute header(r1, "content-encoding")
+      refute header(r1, "vary")
       assert r1.body == String.duplicate("chunk-one ", 20) <> String.duplicate("chunk-two ", 20)
 
       :ok =
@@ -883,7 +1083,7 @@ defmodule MuroPlug.CompressTest do
       assert r5.body == @payload
       _ = await_span(plug)
 
-      # HEAD sends compressed headers and content-length with no DATA body
+      # HEAD skips compression on send_resp and send_chunked while preserving Vary
       c =
         H2Raw.headers(
           c,
@@ -894,14 +1094,13 @@ defmodule MuroPlug.CompressTest do
 
       assert {:ok, r7, c} = H2Raw.response(c, 7)
       assert r7.status == 200
-      assert h2_header(r7, "content-encoding") == "gzip"
+      refute h2_header(r7, "content-encoding")
       assert h2_header(r7, "vary") == "accept-encoding"
-      assert h2_header(r7, "content-length") == Integer.to_string(byte_size(:zlib.gzip(@payload)))
+      assert h2_header(r7, "content-length") == Integer.to_string(byte_size(@payload))
       assert r7.body == ""
       {meas, _meta} = await_span(plug)
       assert meas.resp_body_bytes == 0
 
-      # HEAD on send_chunked also emits compressed headers with no DATA body
       c =
         H2Raw.headers(
           c,
@@ -912,11 +1111,43 @@ defmodule MuroPlug.CompressTest do
 
       assert {:ok, r9, c} = H2Raw.response(c, 9)
       assert r9.status == 200
-      assert h2_header(r9, "content-encoding") == "gzip"
+      refute h2_header(r9, "content-encoding")
       assert h2_header(r9, "vary") == "accept-encoding"
       assert r9.body == ""
       {meas9, _meta9} = await_span(plug)
       assert meas9.resp_body_bytes == 0
+
+      # Eligible uncompressed HTTP/2 response (no accept-encoding) sets Vary: accept-encoding
+      c = H2Raw.headers(c, 11, H2Raw.get_fields("/text"), end_stream: true)
+      assert {:ok, r11, c} = H2Raw.response(c, 11)
+      refute h2_header(r11, "content-encoding")
+      assert h2_header(r11, "vary") == "accept-encoding"
+      assert r11.body == @payload
+      _ = await_span(plug)
+
+      # Plug-set content-length is recomputed to compressed length on HTTP/2
+      c =
+        H2Raw.headers(c, 13, H2Raw.get_fields("/with-cl", [{"accept-encoding", "gzip"}]),
+          end_stream: true
+        )
+
+      assert {:ok, r13, c} = H2Raw.response(c, 13)
+      assert h2_header(r13, "content-encoding") == "gzip"
+      assert h2_header(r13, "content-length") == Integer.to_string(byte_size(r13.body))
+      assert :zlib.gunzip(r13.body) == @payload
+      _ = await_span(plug)
+
+      # Digest header skips compression and leaves Vary absent on HTTP/2
+      c =
+        H2Raw.headers(c, 15, H2Raw.get_fields("/content-digest", [{"accept-encoding", "gzip"}]),
+          end_stream: true
+        )
+
+      assert {:ok, r15, c} = H2Raw.response(c, 15)
+      refute h2_header(r15, "content-encoding")
+      refute h2_header(r15, "vary")
+      assert r15.body == @payload
+      _ = await_span(plug)
 
       H2Raw.close(c)
     end
@@ -982,8 +1213,36 @@ defmodule MuroPlug.CompressTest do
 
       assert {:ok, r, c2} = H2Raw.response(c2, 1)
       refute h2_header(r, "content-encoding")
+      refute h2_header(r, "vary")
       assert r.body == expected
       H2Raw.close(c2)
+    end
+
+    test "HTTP/2 compresses large (> 512 KB) mixed random and text chunk with zstd and gzip" do
+      big = mixed_large_chunk()
+      port = start_server(compress: true, big_chunk: big)
+      c = H2Raw.connect(port)
+
+      {c, _} =
+        Enum.reduce(
+          [{"zstd", &decompress_zstd/1}, {"gzip", &:zlib.gunzip/1}],
+          {c, 1},
+          fn {ae, decode}, {c, sid} ->
+            c =
+              H2Raw.headers(c, sid, H2Raw.get_fields("/chunked-big", [{"accept-encoding", ae}]),
+                end_stream: true
+              )
+
+            assert {:ok, r, c} = H2Raw.response(c, sid, 5_000)
+            assert r.status == 200
+            assert h2_header(r, "content-encoding") == ae
+            assert h2_header(r, "vary") == "accept-encoding"
+            assert decode.(r.body) == big <> "trailing-chunk"
+            {c, sid + 2}
+          end
+        )
+
+      H2Raw.close(c)
     end
 
     test "HTTP/2 send_chunked flushes each compressed chunk immediately (gzip and zstd)" do
@@ -1027,12 +1286,28 @@ defmodule MuroPlug.CompressTest do
 
   defp start_server(opts) do
     {file, opts} = Keyword.pop(opts, :file)
+    {big_chunk, opts} = Keyword.pop(opts, :big_chunk)
 
     plug_opts =
       [payload: @payload, large_payload: @large_payload, test: self()] ++
-        if(file, do: [file: file], else: [])
+        if(file, do: [file: file], else: []) ++
+        if(big_chunk, do: [big_chunk: big_chunk], else: [])
 
     serve({App, plug_opts}, opts)
+  end
+
+  # ~520 KB combining incompressible random bytes with compressible text so
+  # `:zstd.stream/2` must return `{:continue, remainder, output}` multiple times.
+  defp mixed_large_chunk do
+    :crypto.strong_rand_bytes(400_000) <> String.duplicate("csv,row,payload,value\n", 6_000)
+  end
+
+  defp drain_closed?(s, timeout) do
+    case :gen_tcp.recv(s, 0, timeout) do
+      {:ok, _} -> drain_closed?(s, timeout)
+      {:error, :closed} -> true
+      _ -> false
+    end
   end
 
   defp recv_head_and_first_chunk(s, buf) do
