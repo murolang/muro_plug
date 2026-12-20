@@ -10,7 +10,13 @@
   streaming request bodies and flow-controlled responses) until they
   and their workers finish, bounded by Thousand Island's
   `:shutdown_timeout`. Idle HTTP/2 connections still close immediately
-  after `GOAWAY`.
+  after `GOAWAY`. Long-lived HTTP/2 streams (such as SSE, long-polling,
+  or streaming RPCs) now delay orderly server shutdown by up to
+  `:shutdown_timeout` (15 s by default) instead of closing immediately,
+  so tune `thousand_island_options: [shutdown_timeout: ...]` if shorter
+  shutdowns are needed; streams still open when that timeout expires
+  are killed with the connection process and do not emit a `:stop` or
+  `:exception` telemetry event (matching HTTP/1.1).
 * Reject unknown top-level options in `MuroPlug.start_link/1`,
   `MuroPlug.child_spec/1`, and `MuroPlug.PhoenixAdapter.child_specs/2`
   with `ArgumentError` naming the unknown option keys instead of

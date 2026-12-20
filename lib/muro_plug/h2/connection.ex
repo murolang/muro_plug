@@ -235,16 +235,20 @@ defmodule MuroPlug.H2.Connection do
   Graceful server shutdown (RFC 9113 6.8): queue GOAWAY NO_ERROR with the
   highest stream id accepted so far, keep serving streams already open,
   refuse new streams above that id, and close once no streams remain.
+
+  Uses a single-step GOAWAY rather than RFC 9113 6.8's two-step
+  `2^31 - 1` + PING sequence: the listen socket is already closed and
+  shutdown is bounded by `:shutdown_timeout`, so skipping the extra
+  round trip avoids delaying idle closes while any in-flight request
+  already on the wire receives `REFUSED_STREAM` and is safe to retry.
   """
   @spec drain(t()) :: t()
   def drain(%__MODULE__{goaway: g} = c) when g != nil, do: %{c | closing: true}
   def drain(%__MODULE__{draining: sid} = c) when sid != nil, do: maybe_close(c)
 
   def drain(%__MODULE__{} = c) do
-    c
-    |> put_frame(@goaway_frame, 0, 0, <<0::1, c.last_sid::31, @no_error::32>>)
-    |> Map.put(:draining, c.last_sid)
-    |> maybe_close()
+    c = put_frame(c, @goaway_frame, 0, 0, <<0::1, c.last_sid::31, @no_error::32>>)
+    maybe_close(%{c | draining: c.last_sid})
   end
 
   @doc "An invalid or unfinished connection preface: GOAWAY PROTOCOL_ERROR."
@@ -1720,8 +1724,9 @@ defmodule MuroPlug.H2.Connection do
     if code == @no_error and drain_sid != nil do
       %{c | goaway: code}
     else
-      # RFC 9113 6.8: a subsequent GOAWAY must not increase last_stream_id.
-      sid = if drain_sid != nil, do: min(c.last_sid, drain_sid), else: c.last_sid
+      # RFC 9113 6.8: a subsequent GOAWAY must not increase last_stream_id
+      # (`last_sid` is monotonic, so `drain_sid` is always <= `c.last_sid`).
+      sid = drain_sid || c.last_sid
       c = put_frame(c, @goaway_frame, 0, 0, <<0::1, sid::31, code::32>>)
       %{c | goaway: code}
     end

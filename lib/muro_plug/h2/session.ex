@@ -14,7 +14,12 @@ defmodule MuroPlug.H2.Session do
   #     written (so a slow peer slows the worker that streams to it);
   #   * a worker's exit is told to the connection, which resets the
   #     stream if its response was not complete;
-  #   * an idle timer closes a connection with no traffic and no streams.
+  #   * an idle timer closes a connection with no traffic and no open
+  #     streams (and while draining on server shutdown, no running
+  #     workers or open spans);
+  #   * a supervisor `:shutdown` exit drains the connection via
+  #     `Connection.drain/1`, finishing open streams, workers, and spans
+  #     before closing (bounded by Thousand Island's `:shutdown_timeout`).
 
   alias MuroPlug.H2.{Connection, Worker}
   alias MuroPlug.{HTTP, Telemetry}
@@ -324,7 +329,7 @@ defmodule MuroPlug.H2.Session do
     quiet = now() - s.seen
 
     cond do
-      Connection.active(s.conn) > 0 or map_size(s.workers) > 0 or quiet < s.idle ->
+      not quiet?(s) or quiet < s.idle ->
         {:noreply, arm(%{s | timer: nil})}
 
       true ->
@@ -333,23 +338,6 @@ defmodule MuroPlug.H2.Session do
   end
 
   def handle_info(_other, _socket, s), do: {:noreply, s}
-
-  @doc "The server is stopping: GOAWAY, written if the socket still takes it."
-  @spec handle_shutdown(Socket.t(), t()) :: :ok
-  def handle_shutdown(socket, %__MODULE__{} = s) do
-    # Keep the session `flush/2` returns. It has written the GOAWAY and
-    # any DATA that left with it, including the per-stream byte counts
-    # `close_open_spans/1` reports. The socket closes as soon as this
-    # returns. A report already queued is used, and a worker still in
-    # its Plug is `:closed`. GOAWAY itself is unchanged.
-    s =
-      case flush(socket, %{s | conn: Connection.shutdown(s.conn)}) do
-        {_continue_or_close, s} -> s
-      end
-
-    _ = s |> absorb_all_spans() |> close_open_spans()
-    :ok
-  end
 
   @doc "The connection is over: end any open request span, then stop the workers."
   @spec terminate(t()) :: :ok
@@ -504,11 +492,20 @@ defmodule MuroPlug.H2.Session do
   end
 
   # A connection error (GOAWAY with a code) ends the connection at once;
-  # a graceful end waits for the streams still in the table and their
-  # workers/spans to finish.
-  defp drained?(%__MODULE__{conn: conn, workers: workers, spans: spans}) do
-    conn.goaway not in [nil, 0] or
-      (Connection.active(conn) == 0 and map_size(workers) == 0 and map_size(spans) == 0)
+  # a graceful end waits until the session is quiet.
+  defp drained?(%__MODULE__{conn: conn} = s), do: conn.goaway not in [nil, 0] or quiet?(s)
+
+  # Outside server shutdown, a connection is quiet once no streams are
+  # open (a Plug lingering after sending its response cannot hold an idle
+  # or peer-GOAWAY connection open indefinitely). While draining on server
+  # shutdown (bounded by `:shutdown_timeout`), also wait for open stream
+  # workers and telemetry spans to finish cleanly.
+  defp quiet?(%__MODULE__{conn: conn, workers: workers, spans: spans}) do
+    if Connection.draining?(conn) do
+      Connection.active(conn) == 0 and map_size(workers) == 0 and map_size(spans) == 0
+    else
+      Connection.active(conn) == 0
+    end
   end
 
   # Take what the last step produced: nothing in the queue or the events

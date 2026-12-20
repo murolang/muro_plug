@@ -327,8 +327,10 @@ For HTTP/2 (`MuroPlug.H2.Session`):
 * An idle HTTP/2 connection writes `GOAWAY` (`NO_ERROR`) and closes at
   once without waiting out `:idle_timeout`.
 * Streams that do not finish within `:shutdown_timeout` are forcibly
-  stopped when Thousand Island terminates the connection process (and
-  its linked stream workers).
+  stopped when Thousand Island kills the connection process (and its
+  linked stream workers). Like HTTP/1.1 connections killed on timeout,
+  those killed streams do not emit a `:stop` or `:exception` telemetry
+  event.
 
 A WebSocket still closes with status 1001.
 

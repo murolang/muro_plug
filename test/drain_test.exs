@@ -33,6 +33,14 @@ defmodule MuroPlug.DrainTest do
           {:ok, body, conn} = read_all(conn, [])
           send_resp(conn, 200, body <> String.duplicate("x", 40_000 - byte_size(body)))
 
+        "/linger" ->
+          conn = send_resp(conn, 200, "lingered")
+          send(opts[:test], {:lingering, self()})
+
+          receive do
+            :go -> conn
+          end
+
         "/next" ->
           send(opts[:test], :next)
           send_resp(conn, 200, "next")
@@ -318,7 +326,7 @@ defmodule MuroPlug.DrainTest do
       stopper = Task.async(fn -> Supervisor.stop(server, :normal, 5_000) end)
       assert {:closed, frames, _} = H2Raw.drain(c, [], 2_000)
       assert H2Raw.goaway_code(frames) == 0
-      assert System.monotonic_time(:millisecond) - started < 2_000
+      assert System.monotonic_time(:millisecond) - started < 500
       assert :ok = Task.await(stopper)
       refute_receive {:tel, [:muro_plug, :request, _, _], _, %{plug: {Hold, _}}}, 50
     end
@@ -328,6 +336,11 @@ defmodule MuroPlug.DrainTest do
       c = H2Raw.connect(port)
       c = H2Raw.headers(c, 1, H2Raw.get_fields("/hold"), end_stream: true)
       assert_receive {:hold, worker}, 2_000
+
+      assert_receive {:tel, [:muro_plug, :request, :start], _,
+                      %{plug: {Hold, _}, http_version: :"HTTP/2"}},
+                     2_000
+
       mon = Process.monitor(worker)
 
       stopper = Task.async(fn -> Supervisor.stop(server, :normal, 5_000) end)
@@ -336,6 +349,41 @@ defmodule MuroPlug.DrainTest do
       refute Enum.any?(frames, &match?({:headers, _, 1, _}, &1))
       assert_receive {:DOWN, ^mon, :process, ^worker, _reason}, 2_000
       assert :ok = Task.await(stopper)
+
+      # Like HTTP/1.1, a connection killed on :shutdown_timeout does not
+      # emit a :stop or :exception event for streams still open.
+      refute_receive {:tel, [:muro_plug, :request, :stop], _, %{plug: {Hold, _}}}, 100
+      refute_receive {:tel, [:muro_plug, :request, :exception], _, %{plug: {Hold, _}}}, 0
+    end
+
+    test "a Plug lingering after send_resp does not block idle_timeout outside shutdown" do
+      {server, port} = start_server(idle_timeout: 150)
+      c = H2Raw.connect(port)
+      c = H2Raw.headers(c, 1, H2Raw.get_fields("/linger"), end_stream: true)
+      assert {:ok, %{status: 200, body: "lingered"}, c} = H2Raw.response(c, 1)
+      assert_receive {:lingering, worker}, 2_000
+      mon = Process.monitor(worker)
+
+      assert {:closed, frames, _} = H2Raw.drain(c, [], 2_000)
+      assert H2Raw.goaway_code(frames) == 0
+      assert_receive {:DOWN, ^mon, :process, ^worker, {:shutdown, :closed}}, 2_000
+      assert %{error: :closed} = stop_meta(await_span())
+      assert :ok = Supervisor.stop(server, :normal, 5_000)
+    end
+
+    test "a Plug lingering after send_resp does not block peer GOAWAY close" do
+      {server, port} = start_server(idle_timeout: 30_000)
+      c = H2Raw.connect(port)
+      c = H2Raw.headers(c, 1, H2Raw.get_fields("/linger"), end_stream: true)
+      assert {:ok, %{status: 200, body: "lingered"}, c} = H2Raw.response(c, 1)
+      assert_receive {:lingering, worker}, 2_000
+      mon = Process.monitor(worker)
+
+      :ok = H2Raw.goaway(c, 0, 0)
+      assert {:closed, _, _} = H2Raw.drain(c, [], 2_000)
+      assert_receive {:DOWN, ^mon, :process, ^worker, {:shutdown, :closed}}, 2_000
+      assert %{error: :closed} = stop_meta(await_span())
+      assert :ok = Supervisor.stop(server, :normal, 5_000)
     end
   end
 
