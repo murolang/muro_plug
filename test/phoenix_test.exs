@@ -113,4 +113,27 @@ defmodule MuroPlug.PhoenixTest do
       )
     end
   end
+
+  test ":compress option is accepted in :http and :https and validated" do
+    specs =
+      MuroPlug.PhoenixAdapter.child_specs(Endpoint,
+        http: [port: 0, compress: true],
+        https: [
+          port: 0,
+          certfile: MuroPlug.TestCert.certfile(),
+          keyfile: MuroPlug.TestCert.keyfile(),
+          compress: [encodings: ["gzip"], threshold: 512]
+        ],
+        otp_app: :muro_plug
+      )
+
+    assert length(specs) == 2
+
+    assert_raise ArgumentError, ~r/unsupported :compress encoding "br"/, fn ->
+      MuroPlug.PhoenixAdapter.child_specs(Endpoint,
+        http: [port: 0, compress: [encodings: ["br"]]],
+        otp_app: :muro_plug
+      )
+    end
+  end
 end

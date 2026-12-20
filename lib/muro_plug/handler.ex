@@ -73,7 +73,7 @@ defmodule MuroPlug.Handler do
 
   require Logger
 
-  alias MuroPlug.{Adapter, Book, Chunked, HTTP, Shutdown, Step, Telemetry}
+  alias MuroPlug.{Adapter, Book, Chunked, Compress, HTTP, Shutdown, Step, Telemetry}
   alias MuroPlug.H2.Frame, as: H2Frame
   alias MuroPlug.H2.Session
   alias MuroPlug.WebSocket.Connection
@@ -168,6 +168,7 @@ defmodule MuroPlug.Handler do
         scheme: opts.scheme,
         scheme_atom: scheme_atom,
         cfg: cfg,
+        compress: Map.get(opts, :compress),
         default_limits?:
           opts.header_limit == @book_header_limit and opts.body_limit == @book_body_limit,
         peer: peer,
@@ -223,6 +224,7 @@ defmodule MuroPlug.Handler do
       scheme: opts.scheme,
       idle_timeout: opts.idle_timeout,
       http2: opts.http2,
+      compress: Map.get(opts, :compress),
       peer: peer,
       sock: sock
     }
@@ -916,6 +918,7 @@ defmodule MuroPlug.Handler do
         payload = %Adapter{
           socket: socket,
           cfg: ctx.cfg,
+          compress: ctx.compress,
           req: req,
           peer: ctx.peer,
           sock: ctx.sock,
@@ -1128,6 +1131,7 @@ defmodule MuroPlug.Handler do
 
   defp finish({:raised, kind, reason, stack}, req, req_bytes, _tail, socket, span, state) do
     flush_sent_once()
+    Adapter.close_compressor()
     state = %{state | span: span}
     error = :erlang.erase(Adapter.body_error_key())
     error = if error == :undefined, do: nil, else: error
@@ -1298,12 +1302,15 @@ defmodule MuroPlug.Handler do
 
   defp answered(resp, p, conn, req, req_bytes, tail, socket, state) do
     case resp do
-      {:chunked, {:out, _, _, _, _, _, _, span, _, _, _, _, _, _, _, _} = out, resp_bytes} ->
-        last = if span == 4 and not p.head, do: "0\r\n\r\n", else: <<>>
+      {:chunked, {:out, _, _, _, _, _, _, span, _, _, _, _, _, _, _, _} = out, resp_bytes,
+       compressed?} ->
+        {last, tail_size} = finish_chunked_tail(span, p.head, compressed?)
 
         case Socket.send(socket, last) do
           :ok ->
-            done_at = Telemetry.stop_request_span(state.span, conn, req_bytes, resp_bytes)
+            done_at =
+              Telemetry.stop_request_span(state.span, conn, req_bytes, resp_bytes + tail_size)
+
             wrote(out, p, tail, socket, done_at, %{state | span: nil, req_at: nil})
 
           {:error, _} ->
@@ -1320,6 +1327,8 @@ defmodule MuroPlug.Handler do
         end
 
       {:failed, out} ->
+        Adapter.close_compressor()
+
         state =
           finish_request(state, socket, %{
             conn: conn,
@@ -1332,6 +1341,7 @@ defmodule MuroPlug.Handler do
         failed(out, socket, state)
 
       :unsent ->
+        Adapter.close_compressor()
         Logger.error("MuroPlug: #{inspect(elem(state.ctx.plug, 0))} returned without a response")
 
         state =
@@ -1343,6 +1353,35 @@ defmodule MuroPlug.Handler do
           })
 
         refuse(req, socket, state)
+    end
+  end
+
+  defp finish_chunked_tail(span, head?, false) do
+    {if(span == 4 and not head?, do: "0\r\n\r\n", else: <<>>), 0}
+  end
+
+  defp finish_chunked_tail(span, _head?, true) do
+    case Adapter.take_compressor() do
+      nil ->
+        {if(span == 4, do: "0\r\n\r\n", else: <<>>), 0}
+
+      compressor ->
+        tail_bytes = Compress.finish_stream(compressor)
+        tail_size = IO.iodata_length(tail_bytes)
+
+        last =
+          cond do
+            span == 4 and tail_size > 0 ->
+              [:erlang.integer_to_binary(tail_size, 16), "\r\n", tail_bytes, "\r\n0\r\n\r\n"]
+
+            span == 4 ->
+              "0\r\n\r\n"
+
+            true ->
+              tail_bytes
+          end
+
+        {last, tail_size}
     end
   end
 

@@ -40,6 +40,7 @@ defmodule MuroPlug.H2.Session do
     :timer,
     :seen,
     :base_meta,
+    compress: nil,
     auth_cache: nil,
     workers: %{},
     sids: %{},
@@ -226,7 +227,8 @@ defmodule MuroPlug.H2.Session do
       sock: opts.sock,
       idle: cfg.idle,
       seen: now(),
-      base_meta: base_meta
+      base_meta: base_meta,
+      compress: Map.get(opts, :compress)
     }
 
     session = arm(session)
@@ -572,7 +574,8 @@ defmodule MuroPlug.H2.Session do
         host,
         port,
         date_sec,
-        date
+        date,
+        s.compress
       )
 
     pid = :erlang.spawn_link(Worker, :run, [conn0, mod, plug_opts, self(), sid])
