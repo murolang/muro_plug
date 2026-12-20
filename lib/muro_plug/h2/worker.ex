@@ -101,6 +101,7 @@ defmodule MuroPlug.H2.Worker do
           Process.unlink(session)
 
         {:raised, kind, reason, stack} ->
+          Adapter.close_compressor()
           {kind, reason, stack} = unwrap(kind, reason, stack)
 
           # Report before `failed/4`. A response that has already started
@@ -116,6 +117,7 @@ defmodule MuroPlug.H2.Worker do
       end
     catch
       kind, reason ->
+        Adapter.close_compressor()
         {kind, reason, stack} = unwrap(kind, reason, __STACKTRACE__)
 
         send(

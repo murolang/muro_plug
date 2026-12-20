@@ -1303,8 +1303,8 @@ defmodule MuroPlug.Handler do
   defp answered(resp, p, conn, req, req_bytes, tail, socket, state) do
     case resp do
       {:chunked, {:out, _, _, _, _, _, _, span, _, _, _, _, _, _, _, _} = out, resp_bytes,
-       compressor} ->
-        {last, tail_size} = finish_chunked_tail(span, p.head, compressor)
+       compressed?} ->
+        {last, tail_size} = finish_chunked_tail(span, p.head, compressed?)
 
         case Socket.send(socket, last) do
           :ok ->
@@ -1356,11 +1356,11 @@ defmodule MuroPlug.Handler do
     end
   end
 
-  defp finish_chunked_tail(span, head?, nil) do
+  defp finish_chunked_tail(span, head?, false) do
     {if(span == 4 and not head?, do: "0\r\n\r\n", else: <<>>), 0}
   end
 
-  defp finish_chunked_tail(span, _head?, _compressor) do
+  defp finish_chunked_tail(span, _head?, true) do
     case Adapter.take_compressor() do
       nil ->
         {if(span == 4, do: "0\r\n\r\n", else: <<>>), 0}

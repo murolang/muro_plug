@@ -95,10 +95,10 @@ defmodule MuroPlug do
       Eligible responses always carry `vary: accept-encoding` (merging
       with an existing `vary` header without duplicating it or
       overriding `*`), even when left uncompressed because the client
-      did not accept a configured encoding or used `HEAD` (per RFC 9110
-      §12.5.5). `HEAD` responses are not compressed (avoiding
-      compressing and discarding bodies; `content-length` reflects the
-      uncompressed body without `content-encoding`). Responses that
+      did not accept a configured encoding (per RFC 9110 §12.5.5). For
+      `HEAD` requests with a matching encoding, `content-encoding` and
+      `vary: accept-encoding` are sent without compressing the body, and
+      `content-length` is omitted (RFC 9110 §9.3.2 / §8.6). Responses that
       already set `content-encoding`, `content-range`, `content-digest`,
       `repr-digest`, or `content-md5`, carry `cache-control:
       no-transform` or a strong `etag` (strong ETags disable compression

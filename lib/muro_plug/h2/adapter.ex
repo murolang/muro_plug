@@ -43,7 +43,7 @@ defmodule MuroPlug.H2.Adapter do
     :peer,
     :sock,
     compress: nil,
-    compressor: nil,
+    compressed?: false,
     req_headers: [],
     method: "GET",
     head: false,
@@ -58,12 +58,28 @@ defmodule MuroPlug.H2.Adapter do
 
   @sent_key {__MODULE__, :sent}
   @body_error_key {__MODULE__, :body_error}
+  @compressor_key {__MODULE__, :compressor}
   @file_slice 65_536
   @async_limit 16_384
 
   @doc false
   # True once this stream's process has begun a response.
   def sent_key, do: @sent_key
+
+  @doc false
+  def close_compressor do
+    case :erlang.erase(@compressor_key) do
+      :undefined -> :ok
+      compressor -> Compress.close_stream(compressor)
+    end
+  end
+
+  defp take_compressor do
+    case :erlang.erase(@compressor_key) do
+      :undefined -> nil
+      compressor -> compressor
+    end
+  end
 
   @doc false
   # How the request body failed in this process, if it did: `{:status, 413}`
@@ -84,14 +100,14 @@ defmodule MuroPlug.H2.Adapter do
           Compress.compress_resp(p.compress, p.req_headers, status, headers, body, size, p.head)
 
     bodyless = bodyless?(status)
-    cl = if bodyless, do: nil, else: size
+    cl = if bodyless or size == nil, do: nil, else: size
 
     case block(p, status, headers, cl) do
       {:ok, fields} ->
         end_stream = bodyless or p.head or size == 0
         data = if end_stream, do: nil, else: {body, true}
 
-        if size <= @async_limit do
+        if size == nil or size <= @async_limit do
           Process.put(@sent_key, true)
 
           send(
@@ -141,7 +157,7 @@ defmodule MuroPlug.H2.Adapter do
     {encoding, headers} =
       case Compress.prepare_chunked(p.compress, p.req_headers, status, headers, p.head) do
         {:compress, enc, headers} -> {enc, headers}
-        {:vary, headers} -> {nil, headers}
+        {:headers, headers} -> {nil, headers}
         :none -> {nil, headers}
       end
 
@@ -151,7 +167,8 @@ defmodule MuroPlug.H2.Adapter do
 
         case deliver(p, {:headers_fields, fields, end_stream}, nil) do
           {:ok, nil, %{ended: false} = p2} when encoding != nil ->
-            {:ok, nil, %{p2 | compressor: Compress.open_stream(encoding, p.compress)}}
+            :erlang.put(@compressor_key, Compress.open_stream(encoding, p.compress))
+            {:ok, nil, %{p2 | compressed?: true}}
 
           other ->
             other
@@ -165,7 +182,7 @@ defmodule MuroPlug.H2.Adapter do
   @impl true
   def chunk(%__MODULE__{ended: true}, _body), do: :ok
 
-  def chunk(%__MODULE__{compressor: nil} = p, body) do
+  def chunk(%__MODULE__{compressed?: false} = p, body) do
     case IO.iodata_length(body) do
       0 ->
         {:ok, nil, p}
@@ -182,27 +199,34 @@ defmodule MuroPlug.H2.Adapter do
     end
   end
 
-  def chunk(%__MODULE__{compressor: compressor} = p, body) do
+  def chunk(%__MODULE__{compressed?: true} = p, body) do
     case IO.iodata_length(body) do
       0 ->
         {:ok, nil, p}
 
       _ ->
-        {wire_body, compressor} = Compress.stream_chunk(compressor, body)
+        case :erlang.get(@compressor_key) do
+          :undefined ->
+            {:error, :closed}
 
-        case IO.iodata_length(wire_body) do
-          0 ->
-            {:ok, nil, %{p | compressor: compressor}}
+          compressor ->
+            {wire_body, compressor} = Compress.stream_chunk(compressor, body)
+            :erlang.put(@compressor_key, compressor)
 
-          n ->
-            case call(p, nil, {wire_body, false}) do
-              :ok ->
-                Telemetry.add_resp(n)
-                {:ok, nil, %{p | compressor: compressor}}
+            case IO.iodata_length(wire_body) do
+              0 ->
+                {:ok, nil, p}
 
-              {:error, reason} ->
-                Compress.close_stream(compressor)
-                {:error, reason}
+              n ->
+                case call(p, nil, {wire_body, false}) do
+                  :ok ->
+                    Telemetry.add_resp(n)
+                    {:ok, nil, p}
+
+                  {:error, reason} ->
+                    close_compressor()
+                    {:error, reason}
+                end
             end
         end
     end
@@ -220,20 +244,26 @@ defmodule MuroPlug.H2.Adapter do
 
   @doc false
   # The end of a response that was sent in chunks.
-  def finish_chunked(%__MODULE__{ended: true, compressor: c}), do: Compress.close_stream(c)
-  def finish_chunked(%__MODULE__{compressor: nil} = p), do: call(p, nil, {<<>>, true})
+  def finish_chunked(%__MODULE__{ended: true}), do: close_compressor()
+  def finish_chunked(%__MODULE__{compressed?: false} = p), do: call(p, nil, {<<>>, true})
 
-  def finish_chunked(%__MODULE__{compressor: compressor} = p) do
-    tail = Compress.finish_stream(compressor)
-    tail_size = IO.iodata_length(tail)
+  def finish_chunked(%__MODULE__{compressed?: true} = p) do
+    case take_compressor() do
+      nil ->
+        call(p, nil, {<<>>, true})
 
-    case call(p, nil, {tail, true}) do
-      :ok ->
-        if tail_size > 0, do: Telemetry.add_resp(tail_size)
-        :ok
+      compressor ->
+        tail = Compress.finish_stream(compressor)
+        tail_size = IO.iodata_length(tail)
 
-      other ->
-        other
+        case call(p, nil, {tail, true}) do
+          :ok ->
+            if tail_size > 0, do: Telemetry.add_resp(tail_size)
+            :ok
+
+          other ->
+            other
+        end
     end
   end
 

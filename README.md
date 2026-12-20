@@ -131,13 +131,16 @@ HTTP response compression is off by default (`compress: false`). Pass
   flush overhead; set `chunked: false` if needed. `send_file/6` is
   left uncompressed so zero-copy `sendfile` and `content-length` stay
   intact (use `Plug.Static` with pre-compressed files for static
-  assets). `HEAD` responses are also not compressed (avoiding
-  compressing and discarding bodies; `content-length` reflects the
-  uncompressed body without `content-encoding`).
-* Sets `content-encoding` when compressed, and ensures
-  `vary: accept-encoding` on every eligible response — including
-  uncompressed responses when the client did not send a matching
-  `accept-encoding` or sent `HEAD` (RFC 9110 §12.5.5), merging into an
+  assets). For `HEAD` requests with a matching encoding,
+  `content-encoding` and `vary: accept-encoding` are sent without
+  compressing the body (or opening a chunked compressor) and
+  `content-length` is omitted (RFC 9110 §9.3.2 / §8.6); when no
+  encoding matches, `HEAD` sends the uncompressed `content-length`
+  with `vary: accept-encoding`.
+* Sets `content-encoding` when compressed (or negotiated on `HEAD`),
+  and ensures `vary: accept-encoding` on every eligible response —
+  including uncompressed responses when the client did not send a
+  matching `accept-encoding` (RFC 9110 §12.5.5), merging into an
   existing `vary` header without duplicating `accept-encoding` or
   overriding `*`.
 * Skips responses (leaving headers untouched) that already set
