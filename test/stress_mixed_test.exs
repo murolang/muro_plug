@@ -17,7 +17,13 @@ defmodule MuroPlug.StressMixedTest do
   @moduletag timeout: 60_000
 
   setup %{scheme: scheme} do
-    {:ok, server: Stress.serve(scheme, test: self(), ws: [timeout: 30_000])}
+    {:ok,
+     server:
+       Stress.serve(
+         scheme,
+         [test: self(), ws: [timeout: 30_000]],
+         thousand_island_options: [shutdown_timeout: 500]
+       )}
   end
 
   ## HTTP/1.1

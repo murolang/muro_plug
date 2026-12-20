@@ -63,8 +63,10 @@ defmodule MuroPlug.Handler do
   with `:error` set to `:shutdown`. A buffered pipelined follow-up is
   discarded without starting a span.
 
-  HTTP/2 still sends GOAWAY from `MuroPlug.H2.Session.handle_shutdown/2`.
-  A WebSocket still closes with status 1001.
+  HTTP/2 connections send GOAWAY (`NO_ERROR`) with the last processed
+  stream id, refuse streams above it, and finish in-flight streams in
+  `MuroPlug.H2.Session` (bounded by `:shutdown_timeout`). A WebSocket
+  still closes with status 1001.
   """
 
   use ThousandIsland.Handler
@@ -581,7 +583,7 @@ defmodule MuroPlug.Handler do
   def handle_close(socket, state), do: _ = finish_request(state, socket, %{error: :closed})
 
   @impl ThousandIsland.Handler
-  def handle_shutdown(socket, %Session{} = session), do: Session.handle_shutdown(socket, session)
+  def handle_shutdown(_socket, %Session{} = session), do: Session.terminate(session)
 
   def handle_shutdown(socket, %Connection{} = ws) do
     _ = Connection.handle_shutdown(socket, ws)

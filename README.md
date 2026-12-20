@@ -282,17 +282,16 @@ client close, a shutdown 1001, and an idle timeout do not set it.
 `WebSock.terminate/2` is logged and does not replace the ending
 already chosen for the span.
 
-## HTTP/1.1 draining
+## Graceful draining
 
 Thousand Island shuts a listener down by stopping the listen socket
 first, then the connection processes. Each connection traps exits.
-`handle_shutdown/2` runs from that process's `terminate/2`, and the
-socket is closed as soon as the callback returns, so this is the last
-chance to write. The wait is the listener's `:shutdown_timeout`
+The wait is the listener's `:shutdown_timeout`
 (`:thousand_island_options`, default 15 seconds). A connection that
 outlives it is killed and does not run `handle_shutdown/2`.
 
-What this implementation guarantees, while the process is still alive:
+For HTTP/1.1 (`handle_shutdown/2` runs from `terminate/2` and the
+socket closes as soon as it returns), while the process is still alive:
 
 * A request whose Plug has been entered runs to completion and its
   response is written. The shutdown exit stays in the mailbox until
@@ -315,10 +314,26 @@ What this implementation guarantees, while the process is still alive:
   still arriving) ends its span with `:error` set to `:shutdown`.
   A buffered pipelined follow-up is discarded without starting a span.
 
-HTTP/2 is unchanged: `MuroPlug.H2.Session.handle_shutdown/2` writes
-GOAWAY and the socket then closes, and a stream still running ends
-its request span with `:error` set to `:closed`. A WebSocket still
-closes with status 1001.
+For HTTP/2 (`MuroPlug.H2.Session`):
+
+* On shutdown the session writes `GOAWAY` (`NO_ERROR`) with the
+  highest stream id already accepted and keeps serving every stream
+  already open (including request bodies still arriving and responses
+  waiting on flow-control windows) until those streams and their
+  workers finish, then closes cleanly.
+* New streams above that `last_stream_id` are refused with
+  `RST_STREAM` (`REFUSED_STREAM`) without invoking the Plug or
+  starting a request span.
+* An idle HTTP/2 connection (no open streams or running Plugs) writes
+  `GOAWAY` (`NO_ERROR`) and closes at once without waiting out
+  `:idle_timeout`.
+* Streams that do not finish within `:shutdown_timeout` are forcibly
+  stopped when Thousand Island kills the connection process (and its
+  linked stream workers). Like HTTP/1.1 connections killed on timeout,
+  those killed streams do not emit a `:stop` or `:exception` telemetry
+  event.
+
+A WebSocket still closes with status 1001.
 
 ## How it fits together
 

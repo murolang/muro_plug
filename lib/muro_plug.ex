@@ -31,8 +31,10 @@ defmodule MuroPlug do
   `MuroPlug.Telemetry` emits a span for each HTTP request and each
   upgraded WebSocket. On server shutdown an HTTP/1.1 connection
   finishes a request already inside the Plug and does not start
-  another; the README states what that path guarantees. HTTP/2 still
-  sends GOAWAY, and a WebSocket still closes with 1001.
+  another, and an HTTP/2 connection sends GOAWAY (`NO_ERROR`) with its
+  last processed stream id, refuses new streams above it, and finishes
+  in-flight streams (bounded by `:shutdown_timeout`); the README states
+  what those paths guarantee. A WebSocket still closes with 1001.
 
   ## Usage
 

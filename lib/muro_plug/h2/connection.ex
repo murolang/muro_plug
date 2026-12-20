@@ -94,6 +94,7 @@ defmodule MuroPlug.H2.Connection do
             preface_ok: false,
             saw_settings: false,
             goaway: nil,
+            draining: nil,
             peer_goaway: false,
             closing: false,
             paused: false,
@@ -202,6 +203,10 @@ defmodule MuroPlug.H2.Connection do
   @spec closing?(t()) :: boolean()
   def closing?(%__MODULE__{goaway: g, closing: closing}), do: g != nil or closing
 
+  @doc "True when graceful server shutdown has queued GOAWAY NO_ERROR and refuses new streams."
+  @spec draining?(t()) :: boolean()
+  def draining?(%__MODULE__{draining: sid}), do: sid != nil
+
   @doc "True when work was left because the queue was full; call `resume/1` after writing it."
   @spec paused?(t()) :: boolean()
   def paused?(%__MODULE__{paused: p}), do: p
@@ -225,6 +230,26 @@ defmodule MuroPlug.H2.Connection do
   @doc "The server is going away, or the connection was idle for too long: GOAWAY NO_ERROR."
   @spec shutdown(t()) :: t()
   def shutdown(%__MODULE__{} = c), do: %{goaway(c, @no_error) | closing: true}
+
+  @doc """
+  Graceful server shutdown (RFC 9113 6.8): queue GOAWAY NO_ERROR with the
+  highest stream id accepted so far, keep serving streams already open,
+  refuse new streams above that id, and close once no streams remain.
+
+  Uses a single-step GOAWAY rather than RFC 9113 6.8's two-step
+  `2^31 - 1` + PING sequence: the listen socket is already closed and
+  shutdown is bounded by `:shutdown_timeout`, so skipping the extra
+  round trip avoids delaying idle closes while any in-flight request
+  already on the wire receives `REFUSED_STREAM` and is safe to retry.
+  """
+  @spec drain(t()) :: t()
+  def drain(%__MODULE__{goaway: g} = c) when g != nil, do: %{c | closing: true}
+  def drain(%__MODULE__{draining: sid} = c) when sid != nil, do: maybe_close(c)
+
+  def drain(%__MODULE__{} = c) do
+    c = put_frame(c, @goaway_frame, 0, 0, <<0::1, c.last_sid::31, @no_error::32>>)
+    maybe_close(%{c | draining: c.last_sid})
+  end
 
   @doc "An invalid or unfinished connection preface: GOAWAY PROTOCOL_ERROR."
   @spec preface_error(t()) :: t()
@@ -839,7 +864,9 @@ defmodule MuroPlug.H2.Connection do
     # A new stream: the book says whether a HEADERS may open it.
     case Frame.fault(st0, ev) do
       :fNone ->
-        too_many = c.active_streams >= c.cfg.max_concurrent_streams or c.peer_goaway
+        too_many =
+          c.active_streams >= c.cfg.max_concurrent_streams or c.peer_goaway or c.draining != nil
+
         st1 = Frame.next(st0, ev)
         s = %{new_stream(c, sid) | st: st1, hdr_es: es}
         c = %{c | last_sid: max(sid, c.last_sid)}
@@ -1676,6 +1703,10 @@ defmodule MuroPlug.H2.Connection do
        when map_size(streams) == 0,
        do: %{c | closing: true}
 
+  defp maybe_close(%__MODULE__{draining: sid, streams: streams, closing: false} = c)
+       when sid != nil and map_size(streams) == 0,
+       do: %{c | closing: true}
+
   defp maybe_close(c), do: c
 
   # Rapid reset (CVE-2023-44487): too many peer RST_STREAMs in a window.
@@ -1689,9 +1720,16 @@ defmodule MuroPlug.H2.Connection do
 
   ## Output
 
-  defp goaway(%__MODULE__{goaway: nil} = c, code) do
-    c = put_frame(c, @goaway_frame, 0, 0, <<0::1, c.last_sid::31, code::32>>)
-    %{c | goaway: code}
+  defp goaway(%__MODULE__{goaway: nil, draining: drain_sid} = c, code) do
+    if code == @no_error and drain_sid != nil do
+      %{c | goaway: code}
+    else
+      # RFC 9113 6.8: a subsequent GOAWAY must not increase last_stream_id
+      # (`last_sid` is monotonic, so `drain_sid` is always <= `c.last_sid`).
+      sid = drain_sid || c.last_sid
+      c = put_frame(c, @goaway_frame, 0, 0, <<0::1, sid::31, code::32>>)
+      %{c | goaway: code}
+    end
   end
 
   defp goaway(c, _code), do: c
