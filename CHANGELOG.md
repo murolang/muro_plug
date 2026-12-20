@@ -15,6 +15,9 @@
   muro_plug requires a muro_http release with that runtime header
   limit first. `mix.exs` stays `{:muro_http, "~> 0.3.5"}` and the
   package version stays 0.3.0.
+
+## 0.3.0 - 2026-12-20
+
 * Add opt-in HTTP response compression (`:compress`, `false` by default)
   for HTTP/1.1 and HTTP/2 (`MuroPlug.Compress`): negotiates `zstd`,
   `gzip`, `x-gzip`, and `deflate` from `accept-encoding` per RFC 9110
@@ -117,8 +120,6 @@
   * Expand `MuroPlug.Step` inlining in `Mix.Tasks.Compile.MuroInline`
     (adding hot host/header helpers and raising the step's inliner
     budget and unroll limit) without modifying any emitted book module.
-
-## 0.3.0 - 2026-12-15
 
 * Depend on `muro_http` (`runtime: false`) instead of keeping vendored
   book copies in `priv/muro/`. `priv/muro/` is removed (and dropped
