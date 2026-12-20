@@ -414,12 +414,12 @@ defmodule MuroPlug.Compress do
   @doc """
   Decide whether a chunked response should be compressed:
 
-    * `{:compress, encoding, headers}` — compress chunks with `encoding`
+    * `{:compress, encoding, headers}`: compress chunks with `encoding`
       (`content-encoding` and `vary: accept-encoding` added);
-    * `{:headers, headers}` — update response headers without opening a
+    * `{:headers, headers}`: update response headers without opening a
       compressor (`vary: accept-encoding` when uncompressed, or both
       `content-encoding` and `vary: accept-encoding` on `HEAD`);
-    * `:none` — ineligible or chunked compression disabled.
+    * `:none`: ineligible or chunked compression disabled.
   """
   @spec prepare_chunked(
           t() | nil,

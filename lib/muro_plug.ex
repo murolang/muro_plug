@@ -88,7 +88,7 @@ defmodule MuroPlug do
       for every emit target to share that decision.
     * `:idle_timeout` — the book's idle budget in milliseconds, and
       the Thousand Island read timeout. Defaults to `60_000`.
-    * `:compress` — HTTP response compression (`false` by default).
+    * `:compress`: HTTP response compression (`false` by default).
       `true` or a keyword list enables RFC 9110 `Content-Encoding`
       negotiation from the request's `accept-encoding` header(s) for
       both HTTP/1.1 and HTTP/2 (`send_resp/4` and `send_chunked/3`).
@@ -108,28 +108,28 @@ defmodule MuroPlug do
       than `:threshold` (for `send_resp/4`) are left uncompressed with
       headers untouched. Sub-options (invalid keys or values raise
       `ArgumentError`):
-      * `:encodings` — non-empty preference-ordered list of encodings
+      * `:encodings`: non-empty preference-ordered list of encodings
         from `["zstd", "gzip", "x-gzip", "deflate"]` (default: all four,
         or without `"zstd"` if `:zstd` is unavailable).
-      * `:threshold` — minimum uncompressed byte size for `send_resp/4`
+      * `:threshold`: minimum uncompressed byte size for `send_resp/4`
         compression (default `300`; empty bodies are never compressed).
-      * `:chunked` — whether to compress `send_chunked/3` responses,
+      * `:chunked`: whether to compress `send_chunked/3` responses,
         flushing each chunk as it is written (default `true`; on OTP
         releases without `:zstd.flush/1`, chunked negotiation skips
         `"zstd"`). `:threshold` does not apply to chunked responses, so
         streams emitting many tiny chunks can grow on the wire due to
         per-chunk flush overhead; set `chunked: false` to disable.
-      * `:incompressible_content_types` — list of `"type/subtype"` or
+      * `:incompressible_content_types`: list of `"type/subtype"` or
         `"type/*"` media types never compressed (defaults to pre-compressed
         image/audio/video/font/archive formats, `application/pdf`,
         `application/octet-stream`, and `text/event-stream`; pass `[]`
         to compress every content type).
-      * `:deflate_options` — `:zlib` keyword options for `gzip`,
+      * `:deflate_options`: `:zlib` keyword options for `gzip`,
         `x-gzip`, and `deflate`: `:level` (`:none`, `:default`,
         `:best_speed`, `:best_compression`, or `0..9`), `:mem_level`
         (`1..9`), `:strategy` (`:default`, `:filtered`, `:huffman_only`,
         `:rle`, `:fixed`), and `:window_bits` (`9..15`).
-      * `:zstd_options` — `:zstd` keyword options: `:level` (`-7..22`,
+      * `:zstd_options`: `:zstd` keyword options: `:level` (`-7..22`,
         default `3`).
     * `:http2` — serve HTTP/2. Defaults to `true`: over `:https` it is
       negotiated with ALPN `"h2"`, and over `:http` a connection that

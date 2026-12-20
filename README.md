@@ -138,7 +138,7 @@ HTTP response compression is off by default (`compress: false`). Pass
   encoding matches, `HEAD` sends the uncompressed `content-length`
   with `vary: accept-encoding`.
 * Sets `content-encoding` when compressed (or negotiated on `HEAD`),
-  and ensures `vary: accept-encoding` on every eligible response —
+  and ensures `vary: accept-encoding` on every eligible response,
   including uncompressed responses when the client did not send a
   matching `accept-encoding` (RFC 9110 §12.5.5), merging into an
   existing `vary` header without duplicating `accept-encoding` or
