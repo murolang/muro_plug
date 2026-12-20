@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Drain in-flight HTTP/2 streams on orderly server shutdown instead of
+  cutting them off: `MuroPlug.H2.Connection.drain/1` queues `GOAWAY`
+  (`NO_ERROR`) with the highest accepted stream id and refuses new
+  streams above it with `RST_STREAM` (`REFUSED_STREAM`), while
+  `MuroPlug.H2.Session` keeps serving already-open streams (including
+  streaming request bodies and flow-controlled responses) until they
+  and their workers finish, bounded by Thousand Island's
+  `:shutdown_timeout`. Idle HTTP/2 connections still close immediately
+  after `GOAWAY`.
 * Reject unknown top-level options in `MuroPlug.start_link/1`,
   `MuroPlug.child_spec/1`, and `MuroPlug.PhoenixAdapter.child_specs/2`
   with `ArgumentError` naming the unknown option keys instead of

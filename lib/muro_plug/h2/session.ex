@@ -110,7 +110,7 @@ defmodule MuroPlug.H2.Session do
       {:muro_h2, :span_stop, pid, sid, resp_conn, resp_bytes, err} ->
         s = apply_span_stop(s, pid, sid, resp_conn, resp_bytes, err)
 
-        if s.conn.out == [] and s.conn.events == [] do
+        if s.conn.out == [] and s.conn.events == [] and not Connection.closing?(s.conn) do
           loop(socket, s, parent, raw, tags)
         else
           case flush(socket, s) do
@@ -150,8 +150,10 @@ defmodule MuroPlug.H2.Session do
         {:error, reason, s}
 
       {:EXIT, ^parent, :shutdown} when parent != nil ->
-        handle_shutdown(socket, s)
-        {:close, %{s | spans: %{}}}
+        case flush(socket, %{s | conn: Connection.drain(s.conn)}) do
+          {:continue, s} -> loop(socket, s, parent, raw, tags)
+          {:close, s} -> {:close, s}
+        end
 
       {:EXIT, ^parent, reason} when parent != nil ->
         {:error, reason, s}
@@ -282,11 +284,19 @@ defmodule MuroPlug.H2.Session do
 
   def handle_info({:muro_h2, :span_stop, pid, sid, conn, resp_bytes, err}, socket, s) do
     s = apply_span_stop(s, pid, sid, conn, resp_bytes, err)
-    if s.conn.out == [] and s.conn.events == [], do: {:noreply, s}, else: noreply(socket, s)
+
+    if s.conn.out == [] and s.conn.events == [] and not Connection.closing?(s.conn),
+      do: {:noreply, s},
+      else: noreply(socket, s)
   end
 
-  def handle_info({:muro_h2, :span_exception, pid, sid, kind, reason, stack, conn}, _socket, s),
-    do: {:noreply, apply_span_exception(s, pid, sid, kind, reason, stack, conn)}
+  def handle_info({:muro_h2, :span_exception, pid, sid, kind, reason, stack, conn}, socket, s) do
+    s = apply_span_exception(s, pid, sid, kind, reason, stack, conn)
+
+    if s.conn.out == [] and s.conn.events == [] and not Connection.closing?(s.conn),
+      do: {:noreply, s},
+      else: noreply(socket, s)
+  end
 
   def handle_info({:EXIT, pid, reason}, socket, s) do
     case Map.pop(s.sids, pid) do
@@ -314,7 +324,7 @@ defmodule MuroPlug.H2.Session do
     quiet = now() - s.seen
 
     cond do
-      Connection.active(s.conn) > 0 or quiet < s.idle ->
+      Connection.active(s.conn) > 0 or map_size(s.workers) > 0 or quiet < s.idle ->
         {:noreply, arm(%{s | timer: nil})}
 
       true ->
@@ -462,7 +472,7 @@ defmodule MuroPlug.H2.Session do
         # Events the workers' calls produced while this turn ran are
         # picked up on the next message; only a drained connection that
         # is closing ends here.
-        if Connection.closing?(s.conn) and drained?(s.conn) do
+        if Connection.closing?(s.conn) and drained?(s) do
           linger(socket)
           {:close, s}
         else
@@ -494,8 +504,12 @@ defmodule MuroPlug.H2.Session do
   end
 
   # A connection error (GOAWAY with a code) ends the connection at once;
-  # a graceful end waits for the streams still in the table.
-  defp drained?(conn), do: conn.goaway not in [nil, 0] or Connection.active(conn) == 0
+  # a graceful end waits for the streams still in the table and their
+  # workers/spans to finish.
+  defp drained?(%__MODULE__{conn: conn, workers: workers, spans: spans}) do
+    conn.goaway not in [nil, 0] or
+      (Connection.active(conn) == 0 and map_size(workers) == 0 and map_size(spans) == 0)
+  end
 
   # Take what the last step produced: nothing in the queue or the events
   # means the turn is done.

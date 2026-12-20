@@ -128,6 +128,96 @@ defmodule MuroPlug.H2ConnectionTest do
     assert {[{7, 0, 0, <<0::32, 0::32>>}], _} = out(c)
   end
 
+  test "drain/1 on an idle connection queues GOAWAY NO_ERROR and closes immediately" do
+    c = Connection.new()
+    {_, c} = out(c)
+    c = Connection.drain(c)
+    assert Connection.draining?(c)
+    assert Connection.closing?(c)
+    assert {[{7, 0, 0, <<0::32, 0::32>>}], c} = out(c)
+
+    # Repeat drain/1 or shutdown/1 does not queue a second GOAWAY NO_ERROR.
+    c = c |> Connection.drain() |> Connection.shutdown()
+    assert {[], _} = out(c)
+  end
+
+  test "drain/1 keeps open streams running, refuses new streams, and closes once drained" do
+    c = Connection.new()
+    {_, c} = out(c)
+
+    c =
+      Connection.input(
+        c,
+        H2Raw.preface() <>
+          H2Raw.frame(:settings, 0, 0, <<>>) <>
+          H2Raw.frame(:headers, 4, 1, request_block("/upload"))
+      )
+
+    {_, c} = out(c)
+    {[{:request, %{sid: 1}}], c} = Connection.take_events(c)
+
+    # Server begins draining with stream 1 still open.
+    c = Connection.drain(c)
+    assert Connection.draining?(c)
+    refute Connection.closing?(c)
+    assert {[{7, 0, 0, <<1::32, 0::32>>}], c} = out(c)
+
+    # A new stream above last_sid (stream 3) is refused with REFUSED_STREAM
+    # without emitting a :request event.
+    c = Connection.input(c, H2Raw.frame(:headers, 5, 3, request_block("/new")))
+    {fs, c} = out(c)
+    assert {3, 0, 3, <<7::32>>} in fs
+    assert {[{:cancel, 3}], c} = Connection.take_events(c)
+    assert Connection.active(c) == 1
+    refute Connection.closing?(c)
+
+    # In-flight DATA on stream 1 still arrives and finishes the request body.
+    c = Connection.input(c, H2Raw.frame(:data, 1, 1, "body"))
+    assert {[{:body, 1, {:data, "body"}}, {:body, 1, :eof}], c} = Connection.take_events(c)
+
+    # Stream 1 responds; once closed, the connection marks itself closing.
+    block = Headers.encode([{":status", "200"}, {"content-length", "2"}])
+    c = Connection.respond(c, 1, {:headers, block, false}, {"ok", true}, :from)
+    {fs, c} = out(c)
+    assert [{1, 4, 1, ^block}, {0, 1, 1, "ok"}] = fs
+    assert {[{:reply, :from, :ok}], c} = Connection.take_events(c)
+    assert Connection.active(c) == 0
+    assert Connection.closing?(c)
+  end
+
+  test "a protocol error during draining never raises GOAWAY last_stream_id" do
+    c = Connection.new()
+    {_, c} = out(c)
+
+    c =
+      Connection.input(
+        c,
+        H2Raw.preface() <>
+          H2Raw.frame(:settings, 0, 0, <<>>) <>
+          H2Raw.frame(:headers, 5, 1, request_block("/"))
+      )
+
+    {_, c} = out(c)
+    {_, c} = Connection.take_events(c)
+
+    c = Connection.drain(c)
+    assert {[{7, 0, 0, <<1::32, 0::32>>}], c} = out(c)
+
+    # Stream 3 is refused (updating last_sid to 3), then a protocol error
+    # (PING on stream 1) triggers an error GOAWAY whose last_stream_id must
+    # stay <= 1 per RFC 9113 6.8.
+    c =
+      Connection.input(
+        c,
+        H2Raw.frame(:headers, 5, 3, request_block("/late")) <>
+          H2Raw.frame(:ping, 0, 1, "12345678")
+      )
+
+    {fs, c} = out(c)
+    assert {7, 0, 0, <<1::32, 1::32>>} in fs
+    assert Connection.closing?(c)
+  end
+
   test "preface_error/1 queues GOAWAY PROTOCOL_ERROR after SETTINGS and closes" do
     c = Connection.new() |> Connection.preface_error()
     assert Connection.closing?(c)
