@@ -15,6 +15,24 @@
   muro_plug requires a muro_http release with that runtime header
   limit first. `mix.exs` stays `{:muro_http, "~> 0.3.5"}` and the
   package version stays 0.3.0.
+* Add opt-in HTTP response compression (`:compress`, `false` by default)
+  for HTTP/1.1 and HTTP/2 (`MuroPlug.Compress`): negotiates `zstd`,
+  `gzip`, `x-gzip`, and `deflate` from `accept-encoding` per RFC 9110
+  §12.5.3, compresses eligible `send_resp/4` and streaming
+  `send_chunked/3` responses (flushing each chunk via `:zlib` `:sync`
+  or OTP 29 `:zstd.flush/1`), sets `content-encoding` when compressed
+  and merges `vary: accept-encoding` on every eligible response
+  (including uncompressed ones per RFC 9110 §12.5.5), negotiates
+  `content-encoding` on `HEAD` without compressing the body (omitting
+  `content-length` per RFC 9110 §9.3.2 / §8.6), skips `send_file/6`,
+  responses carrying `content-encoding`,
+  `content-range`, `content-digest`, `repr-digest`, `content-md5`,
+  `cache-control: no-transform`, strong `etag` (weak `W/` ETags remain
+  eligible), `1xx`/`204`/`206`/`304`, incompressible media types
+  (including `text/event-stream`), or `send_resp/4` bodies below
+  `:threshold` (default `300`), and validates `:encodings` (non-empty),
+  `:threshold`, `:chunked`, `:incompressible_content_types`,
+  `:deflate_options`, and `:zstd_options` with `ArgumentError`.
 * Drain in-flight HTTP/2 streams on orderly server shutdown instead of
   cutting them off: `MuroPlug.H2.Connection.drain/1` queues `GOAWAY`
   (`NO_ERROR`) with the highest accepted stream id and refuses new

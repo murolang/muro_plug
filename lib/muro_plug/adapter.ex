@@ -24,7 +24,7 @@ defmodule MuroPlug.Adapter do
 
   @behaviour Plug.Conn.Adapter
 
-  alias MuroPlug.{Chunked, HTTP, Shutdown, Step, Telemetry}
+  alias MuroPlug.{Chunked, Compress, HTTP, Shutdown, Step, Telemetry}
   alias ThousandIsland.Socket
 
   defstruct [
@@ -33,6 +33,7 @@ defmodule MuroPlug.Adapter do
     :req,
     :peer,
     :sock,
+    compress: nil,
     method: "GET",
     headers: [],
     upgrade: nil,
@@ -47,9 +48,26 @@ defmodule MuroPlug.Adapter do
 
   @sent_key {__MODULE__, :sent}
   @body_error_key {__MODULE__, :body_error}
+  @compressor_key {__MODULE__, :compressor}
 
   @doc false
   def sent_key, do: @sent_key
+
+  @doc false
+  def close_compressor do
+    case :erlang.erase(@compressor_key) do
+      :undefined -> :ok
+      compressor -> Compress.close_stream(compressor)
+    end
+  end
+
+  @doc false
+  def take_compressor do
+    case :erlang.erase(@compressor_key) do
+      :undefined -> nil
+      compressor -> compressor
+    end
+  end
 
   @doc false
   # How a streamed request body failed during this request, if it did:
@@ -68,18 +86,25 @@ defmodule MuroPlug.Adapter do
 
   @impl true
   def send_resp(%__MODULE__{} = p, status, headers, body) do
+    size = if is_binary(body), do: byte_size(body), else: :erlang.iolist_size(body)
+
+    {headers, body, size} =
+      if p.compress == nil,
+        do: {headers, body, size},
+        else: Compress.compress_resp(p.compress, p.headers, status, headers, body, size, p.head)
+
     {close?, has_date?, has_conn?} = scan_resp_headers(headers, false, false, false)
     {:out, _, _, _, _, _, _, _, _, _, _, keep, _, _, _, _} = out = hand(p, status, close?, 0)
     bodyless = bodyless?(status)
-    size = if is_binary(body), do: byte_size(body), else: :erlang.iolist_size(body)
+    omit_cl? = bodyless or size == nil
     drop_conn? = keep == 1 and has_conn?
 
     data =
       build_resp_data(
         HTTP.status_line(p.http11, status),
-        bodyless,
+        omit_cl?,
         p.head,
-        size,
+        size || 0,
         has_date?,
         keep == 1,
         drop_conn?,
@@ -152,6 +177,13 @@ defmodule MuroPlug.Adapter do
 
   @impl true
   def send_chunked(%__MODULE__{} = p, status, headers) do
+    {encoding, headers} =
+      case Compress.prepare_chunked(p.compress, p.headers, status, headers, p.head) do
+        {:compress, enc, headers} -> {enc, headers}
+        {:headers, headers} -> {nil, headers}
+        :none -> {nil, headers}
+      end
+
     {close?, has_date?, has_conn?} = scan_resp_headers(headers, false, false, false)
     {:out, _, _, _, _, _, _, span, _, _, _, keep, _, _, _, _} = out = hand(p, status, close?, 2)
     drop_conn? = keep == 1 and has_conn?
@@ -169,13 +201,24 @@ defmodule MuroPlug.Adapter do
     :erlang.put(@sent_key, true)
 
     case Socket.send(p.socket, head) do
-      :ok -> {:ok, nil, %{p | resp: {:chunked, out, 0}}}
-      {:error, _} -> {:ok, nil, %{p | resp: {:failed, out}}}
+      :ok ->
+        compressed? =
+          if encoding != nil do
+            :erlang.put(@compressor_key, Compress.open_stream(encoding, p.compress))
+            true
+          else
+            false
+          end
+
+        {:ok, nil, %{p | resp: {:chunked, out, 0, compressed?}}}
+
+      {:error, _} ->
+        {:ok, nil, %{p | resp: {:failed, out}}}
     end
   end
 
   @impl true
-  def chunk(%__MODULE__{resp: {:chunked, out, resp_bytes}} = p, body) do
+  def chunk(%__MODULE__{resp: {:chunked, out, resp_bytes, false}} = p, body) do
     size = if is_binary(body), do: byte_size(body), else: :erlang.iolist_size(body)
 
     cond do
@@ -191,11 +234,48 @@ defmodule MuroPlug.Adapter do
             else: body
 
         case Socket.send(p.socket, data) do
-          :ok ->
-            {:ok, nil, %{p | resp: {:chunked, out, resp_bytes + size}}}
+          :ok -> {:ok, nil, %{p | resp: {:chunked, out, resp_bytes + size, false}}}
+          {:error, reason} -> {:error, reason}
+        end
+    end
+  end
 
-          {:error, reason} ->
-            {:error, reason}
+  def chunk(%__MODULE__{resp: {:chunked, out, resp_bytes, true}} = p, body) do
+    size = if is_binary(body), do: byte_size(body), else: :erlang.iolist_size(body)
+
+    cond do
+      size == 0 or p.head ->
+        {:ok, nil, p}
+
+      true ->
+        case :erlang.get(@compressor_key) do
+          :undefined ->
+            {:error, :closed}
+
+          compressor ->
+            {wire_body, compressor} = Compress.stream_chunk(compressor, body)
+            :erlang.put(@compressor_key, compressor)
+            wire_size = IO.iodata_length(wire_body)
+
+            if wire_size == 0 do
+              {:ok, nil, p}
+            else
+              {:out, _, _, _, _, _, _, span, _, _, _, _, _, _, _, _} = out
+
+              data =
+                if span == 4,
+                  do: [:erlang.integer_to_binary(wire_size, 16), "\r\n", wire_body, "\r\n"],
+                  else: wire_body
+
+              case Socket.send(p.socket, data) do
+                :ok ->
+                  {:ok, nil, %{p | resp: {:chunked, out, resp_bytes + wire_size, true}}}
+
+                {:error, reason} ->
+                  close_compressor()
+                  {:error, reason}
+              end
+            end
         end
     end
   end

@@ -77,8 +77,9 @@ Options (`MuroPlug.child_spec/1`, and the endpoint's `:http` and
 `:max_body` (the book's `max`, default 8_000_000), `:header_limit`
 (HTTP/1.1 header block, default 16_384, range `1..2^64-1`), `:body_limit` (HTTP/1.1
 buffered body, default 16_384), `:idle_timeout` (default 60_000 ms),
-`:http2` (default `true`), `:http2_options`, and
-`:thousand_island_options`.
+`:compress` (default `false`; `true` or keyword list for HTTP/1.1 and
+HTTP/2 response compression), `:http2` (default `true`),
+`:http2_options`, and `:thousand_island_options`.
 
 With `scheme: :https` the server runs on
 `ThousandIsland.Transports.SSL`, and these TLS options go through
@@ -95,9 +96,10 @@ Phoenix endpoint passes its own), `:cipher_suite` (`:strong` or
 top-level ones override them. `:ssl` is started before the listener.
 Unknown top-level options, a bad `:scheme`, a missing key or
 certificate, a missing file, other ALPN protocol lists, an invalid
-`:http2` or `:http2_options`, a `:header_limit` outside `1..2^64-1`, a
-`:body_limit` outside `0..2^32-1`, or TLS options with `scheme: :http`
-(top-level or in `:transport_options`) raise `ArgumentError`.
+:compress`, `:http2`, or `:http2_options`, a `:header_limit` outside
+`1..2^64-1`, a `:body_limit` outside `0..2^32-1`, or TLS options with
+`scheme: :http` (top-level or in `:transport_options`) raise
+`ArgumentError`.
 
 The handler and adapter are the same on both transports: Thousand
 Island finishes the handshake, and every read and write is
@@ -107,6 +109,58 @@ client certificate (DER) when one was sent. `send_file` over TLS is
 Thousand Island's SSL `sendfile/4`: `:file.pread` of at most 1 MiB at
 a time, written with `:ssl.send` (TCP uses the kernel's
 `:file.sendfile`).
+
+## Response compression
+
+HTTP response compression is off by default (`compress: false`). Pass
+`compress: true` or a keyword list to `MuroPlug` (or inside `:http` /
+`:https` in `MuroPlug.PhoenixAdapter`) to enable RFC 9110
+`Content-Encoding` negotiation on both HTTP/1.1 and HTTP/2:
+
+* Negotiates against the request's `accept-encoding` header(s)
+  (honoring q-values, wildcards, explicit `q=0` exclusions, and
+  explicit `identity` preferences) using the non-empty server
+  preference order in `:encodings` (default
+  `["zstd", "gzip", "x-gzip", "deflate"]` when `:zstd` is available).
+* Compresses eligible `send_resp/4` bodies at or above `:threshold`
+  (default `300` bytes; empty bodies are never compressed) and
+  `send_chunked/3` streams when `:chunked` is `true` (the default;
+  each `chunk/2` flushes immediately via `:zlib` `:sync` or OTP 29
+  `:zstd.flush/1`). `:threshold` does not apply to `send_chunked/3`,
+  so streams of many tiny chunks can grow on the wire from per-chunk
+  flush overhead; set `chunked: false` if needed. `send_file/6` is
+  left uncompressed so zero-copy `sendfile` and `content-length` stay
+  intact (use `Plug.Static` with pre-compressed files for static
+  assets). For `HEAD` requests with a matching encoding,
+  `content-encoding` and `vary: accept-encoding` are sent without
+  compressing the body (or opening a chunked compressor) and
+  `content-length` is omitted (RFC 9110 §9.3.2 / §8.6); when no
+  encoding matches, `HEAD` sends the uncompressed `content-length`
+  with `vary: accept-encoding`.
+* Sets `content-encoding` when compressed (or negotiated on `HEAD`),
+  and ensures `vary: accept-encoding` on every eligible response,
+  including uncompressed responses when the client did not send a
+  matching `accept-encoding` (RFC 9110 §12.5.5), merging into an
+  existing `vary` header without duplicating `accept-encoding` or
+  overriding `*`.
+* Skips responses (leaving headers untouched) that already set
+  `content-encoding`, `content-range`, `content-digest`,
+  `repr-digest`, or `content-md5`, carry `cache-control: no-transform`
+  or a strong `etag` (strong ETags disable compression rather than
+  being rewritten; emit a weak `W/` ETag to allow compression), return
+  `1xx`/`204`/`206`/`304`, or match `:incompressible_content_types`
+  (defaults to pre-compressed media/archive/font formats,
+  `application/pdf`, `application/octet-stream`, and
+  `text/event-stream`; pass `[]` to compress all types).
+* Tuning options: `:deflate_options` (`:level`, `:mem_level`,
+  `:strategy`, `:window_bits` `9..15`) and `:zstd_options` (`:level`
+  `-7..22`, default `3`). Request telemetry `:resp_body_bytes` reports
+  the payload octets written on the wire (`0` for `HEAD`).
+* Security note (BREACH): compressing TLS responses that combine
+  attacker-controlled input with secrets (such as CSRF tokens) can
+  expose those secrets via response length side-channels; leave
+  `:compress` disabled or set `cache-control: no-transform` on
+  sensitive endpoints.
 
 ## WebSockets
 

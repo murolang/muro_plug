@@ -59,17 +59,23 @@ defmodule MuroPlug.LimitsTest do
   end
 
   test "bad header and body limits raise at startup" do
-    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.18446744073709551615, got 0/, fn ->
-      opts!(header_limit: 0)
-    end
+    assert_raise ArgumentError,
+                 ~r/:header_limit must be in 1\.\.18446744073709551615, got 0/,
+                 fn ->
+                   opts!(header_limit: 0)
+                 end
 
-    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.18446744073709551615, got -1/, fn ->
-      opts!(header_limit: -1)
-    end
+    assert_raise ArgumentError,
+                 ~r/:header_limit must be in 1\.\.18446744073709551615, got -1/,
+                 fn ->
+                   opts!(header_limit: -1)
+                 end
 
-    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.18446744073709551615, got :big/, fn ->
-      opts!(header_limit: :big)
-    end
+    assert_raise ArgumentError,
+                 ~r/:header_limit must be in 1\.\.18446744073709551615, got :big/,
+                 fn ->
+                   opts!(header_limit: :big)
+                 end
 
     assert_raise ArgumentError,
                  ~r/:header_limit must be in 1\.\.18446744073709551615, got 18446744073709551616/,
@@ -89,8 +95,10 @@ defmodule MuroPlug.LimitsTest do
     assert opts!(header_limit: @book)[:handler_options].header_limit == @book
     assert opts!(header_limit: @book + 1)[:handler_options].header_limit == @book + 1
     assert opts!(header_limit: 32_768)[:handler_options].header_limit == 32_768
+
     assert opts!(header_limit: 0xFFFFFFFFFFFFFFFF)[:handler_options].header_limit ==
              0xFFFFFFFFFFFFFFFF
+
     assert opts!(body_limit: 0)[:handler_options].body_limit == 0
     assert opts!(body_limit: 0xFFFFFFFF)[:handler_options].body_limit == 0xFFFFFFFF
   end
