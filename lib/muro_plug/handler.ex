@@ -108,17 +108,7 @@ defmodule MuroPlug.Handler do
       }
 
       out =
-        Step.stepFact(
-          Step.readSt(),
-          @fact_accepted,
-          <<>>,
-          opts.max_body,
-          0,
-          0,
-          0,
-          0,
-          opts.idle_timeout
-        )
+        book_step(Step.readSt(), @fact_accepted, <<>>, cfg)
 
       scheme_atom =
         case opts.scheme do
@@ -481,7 +471,7 @@ defmodule MuroPlug.Handler do
       cfg = state.ctx.cfg
 
       state.st
-      |> Step.stepFact(@fact_bytes, buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+      |> book_step(@fact_bytes, buf, cfg)
       |> act(socket, state, false)
     end
   end
@@ -531,11 +521,11 @@ defmodule MuroPlug.Handler do
             state.st
           else
             state.st
-            |> Step.stepFact(@fact_bytes, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+            |> book_step(@fact_bytes, state.buf, cfg)
             |> Step.take()
           end
 
-        _ = Step.stepFact(st, @fact_now, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+        _ = book_step(st, @fact_now, state.buf, cfg)
         _ = finish_request(state, socket, %{error: :timeout})
         :ok
 
@@ -550,7 +540,7 @@ defmodule MuroPlug.Handler do
     # request span. A request whose headers or body were still arriving
     # ends with `:timeout`.
     cfg = state.ctx.cfg
-    _ = Step.stepFact(state.st, @fact_now, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+    _ = book_step(state.st, @fact_now, state.buf, cfg)
     _ = finish_request(state, socket, %{error: :timeout})
     :ok
   end
@@ -650,32 +640,22 @@ defmodule MuroPlug.Handler do
 
   ## The book's verdicts
 
-  # The emitted step folds headerLimit and bodyLimit in as 16384
-  # (http/limits.muro in muro_http). When the listener asks for those
-  # defaults, this is the book's Out unchanged. A tighter header limit
-  # closes with the book's capCode on that shorter window. A different
-  # body limit moves only the buffer-or-stream threshold: the host
-  # waits where the book already chose to stream, or serves where the
-  # book is still waiting. The book would need headerLimit and
-  # bodyLimit as runtime arguments of stepFact (and of the comparisons
-  # in statusHe, capScan, streamLen, and chunkStatus) for that decision
-  # to live in the book. A header block past 16384 cannot be accepted
-  # here: stepFact has already refused it.
+  # stepFactHl takes the listener's header limit. bodyLimit is still
+  # the constant 16384 in the book. When the listener asks for both
+  # defaults, this is the book's Out unchanged. A different body limit
+  # moves only the buffer-or-stream threshold: the host waits where the
+  # book already chose to stream, or serves where the book is still
+  # waiting. The header cap, above or below 16384, is the book's.
+
+  defp book_step(st, fact, buf, cfg, n \\ 0, owed \\ 0) do
+    Step.stepFactHl(st, fact, buf, cfg.max_body, n, owed, 0, 0, cfg.idle, cfg.header_limit)
+  end
 
   defp act(out, socket, %{ctx: %{default_limits?: true}} = state, check_shutdown?),
     do: act_book(out, socket, state, check_shutdown?)
 
-  defp act(out, socket, state, check_shutdown?) do
-    case header_cap(state) do
-      nil ->
-        act_tuned(out, socket, state, check_shutdown?)
-
-      status ->
-        state = finish_request(state, socket, %{status: status, error: {:protocol, status}})
-        _ = Socket.send(socket, HTTP.status_close(status))
-        {:close, state}
-    end
-  end
+  defp act(out, socket, state, check_shutdown?),
+    do: act_tuned(out, socket, state, check_shutdown?)
 
   defp act_tuned(
          {:out, _, _, _, _, 1, _, _, _, _, _, _, _, _, _, _} = out,
@@ -773,26 +753,6 @@ defmodule MuroPlug.Handler do
 
   defp known_end?(_, _), do: false
 
-  defp header_cap(%{buf: buf, ctx: %{cfg: %{header_limit: limit}}})
-       when limit < @book_header_limit do
-    size = byte_size(buf)
-
-    if size > limit and Step.headerEnd(buf) > limit do
-      # capScan takes the first headerLimit bytes. A shorter buffer
-      # slices to empty, and capCode then answers 501. Pad with tchar
-      # so only this window sets the LF / SP / non-tchar bits. The book
-      # would need capCode to scan min(headerLimit, sliceLen), or
-      # headerLimit as a runtime argument, for the host to pass the
-      # window through unchanged.
-      window = binary_part(buf, 0, limit)
-      Step.capCode(window <> :binary.copy("a", @book_header_limit - limit))
-    else
-      nil
-    end
-  end
-
-  defp header_cap(_state), do: nil
-
   # The book is still waiting on a body it would buffer at 16384.
   # The listener's lower body_limit streams it now.
   defp stream_early?(out, %{buf: buf, ctx: %{cfg: %{body_limit: limit}}})
@@ -862,7 +822,7 @@ defmodule MuroPlug.Handler do
 
         out
         |> Step.take()
-        |> Step.stepFact(@fact_wrote, state.buf, cfg.max_body, 1, 1, 0, 0, cfg.idle)
+        |> book_step(@fact_wrote, state.buf, cfg, 1, 1)
         |> act(socket, state, true)
 
       {:error, _} ->
@@ -876,7 +836,7 @@ defmodule MuroPlug.Handler do
 
     out
     |> Step.take()
-    |> Step.stepFact(@fact_failed, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+    |> book_step(@fact_failed, state.buf, cfg)
     |> act(socket, state, true)
   end
 
@@ -1363,7 +1323,7 @@ defmodule MuroPlug.Handler do
 
     {:out, phase, _, _, _, want_read, _, _, cover, _, _, _, _, _, _, _} =
       next =
-      Step.stepFact(Step.take(out), @fact_wrote, state.buf, cfg.max_body, 1, 1, 0, 0, cfg.idle)
+      book_step(Step.take(out), @fact_wrote, state.buf, cfg, 1, 1)
 
     # Fast common path: completed non-pipelined keep-alive request on an
     # active socket with default limits: one single state update.
@@ -1408,7 +1368,7 @@ defmodule MuroPlug.Handler do
           state = arm_request(%{state | st: Step.take(next)}, p.leftover)
 
           state.st
-          |> Step.stepFact(@fact_bytes, state.buf, cfg.max_body, 0, 0, 0, 0, cfg.idle)
+          |> book_step(@fact_bytes, state.buf, cfg)
           |> act(socket, state, true)
 
         true ->

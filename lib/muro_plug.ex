@@ -62,20 +62,18 @@ defmodule MuroPlug do
     * `:ip` — listen address tuple. Defaults to all interfaces.
     * `:max_body` — the book's `max`: a Content-Length or chunked
       total past this is 413. Defaults to `8_000_000`.
-    * `:header_limit` - the HTTP/1.1 header block limit, the book's
-      `headerLimit`. A block of this many bytes is still legal. One
-      byte past it, with the headers unfinished or the block ending
-      past the limit, is closed with the book's cap status for that
-      window: 414 when the window holds a SP and no LF, 501 when every
-      byte is a tchar, 400 otherwise, and 431 when the request line
-      fit. Defaults to `16_384`, the 0.2.3 threshold and the value in
-      `muro_http`'s `http/limits.muro`. The emitted step compares the
-      block with that constant inside `stepFact`, so the option cannot
-      be raised above `16_384`. A larger block needs `headerLimit` as
-      a runtime argument of the step (or a re-emitted book with a
-      different `limits.muro`). This is not
-      `:http2_options` `:max_header_block` (one HTTP/2 header block,
-      default 65_536).
+    * `:header_limit` - the HTTP/1.1 header block limit. A block of
+      this many bytes is still legal. One byte past it, with the
+      headers unfinished or the block ending past the limit, is
+      closed with the book's cap status for that window: 414 when the
+      window holds a SP and no LF, 501 when every byte is a tchar,
+      400 otherwise, and 431 when the request line fit. Defaults to
+      `16_384`. The range is `1..2^64-1`. The handler passes this
+      value to `stepFactHl` on the accepted fact and every later
+      fact, so the book decides the cap above and below 16384. The
+      connection buffers the header block up to this limit. This is
+      not `:http2_options` `:max_header_block` (one HTTP/2 header
+      block, default 65_536).
     * `:body_limit` - the HTTP/1.1 buffered body limit, the book's
       `bodyLimit`. A declared body of this many bytes stays buffered.
       One byte past it is streamed when the length is within
@@ -187,12 +185,12 @@ defmodule MuroPlug do
 
   @known_options @options ++ @tls_options
 
-  # http/limits.muro in muro_http. The emitted step folds these in, so a
-  # header block past 16384 is already refused before the host can
-  # accept it. A body past 16384 is already a stream decision.
+  # http/limits.muro in muro_http. stepFactHl takes the header limit.
+  # bodyLimit stays 16384 in the book, so a body past that is already
+  # a stream decision the host may adjust.
   @book_header_limit 16_384
   @book_body_limit 16_384
-  @header_limit_range 1..16_384
+  @header_limit_range 1..0xFFFFFFFFFFFFFFFF
   @body_limit_range 0..0xFFFFFFFF
 
   @alpn_h1 ["http/1.1"]
@@ -370,9 +368,7 @@ defmodule MuroPlug do
 
   defp limit_message(:header_limit, value, range) do
     "MuroPlug: :header_limit must be in #{inspect(range)}, got #{inspect(value)}. " <>
-      "The emitted step compares the block with headerLimit inside stepFact " <>
-      "(16384 in muro_http's http/limits.muro). A larger block needs headerLimit " <>
-      "as a runtime argument of that step."
+      "The connection buffers the header block up to this limit."
   end
 
   defp limit_message(name, value, range) do

@@ -3,11 +3,10 @@ defmodule MuroPlug.LimitsTest do
   HTTP/1.1 `headerLimit` and `bodyLimit`.
 
   0.2.3 baked both thresholds at 16384. `http/limits.muro` in
-  `muro_http` still does: the emitted step compares
-  the header block and the buffered body with those constants. A
-  listener's `:header_limit` cannot go above 16384, because `stepFact`
-  has already refused the block. A `:body_limit` other than 16384 is
-  applied by the host around that step. `:max_body` stays the 413 cap.
+  `muro_http` still defaults both to 16384. `:header_limit` is passed
+  to `stepFactHl`, so the book applies that cap above and below
+  16384. A `:body_limit` other than 16384 is applied by the host
+  around that step. `:max_body` stays the 413 cap.
   """
   use ExUnit.Case, async: true
 
@@ -60,17 +59,23 @@ defmodule MuroPlug.LimitsTest do
   end
 
   test "bad header and body limits raise at startup" do
-    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.16384, got 0/, fn ->
+    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.18446744073709551615, got 0/, fn ->
       opts!(header_limit: 0)
     end
 
-    assert_raise ArgumentError, ~r/headerLimit inside stepFact/, fn ->
-      opts!(header_limit: @book + 1)
+    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.18446744073709551615, got -1/, fn ->
+      opts!(header_limit: -1)
     end
 
-    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.16384, got :big/, fn ->
+    assert_raise ArgumentError, ~r/:header_limit must be in 1\.\.18446744073709551615, got :big/, fn ->
       opts!(header_limit: :big)
     end
+
+    assert_raise ArgumentError,
+                 ~r/:header_limit must be in 1\.\.18446744073709551615, got 18446744073709551616/,
+                 fn ->
+                   opts!(header_limit: 0xFFFFFFFFFFFFFFFF + 1)
+                 end
 
     assert_raise ArgumentError, ~r/:body_limit must be in 0\.\.4294967295, got -1/, fn ->
       opts!(body_limit: -1)
@@ -82,6 +87,10 @@ defmodule MuroPlug.LimitsTest do
 
     assert opts!(header_limit: 1)[:handler_options].header_limit == 1
     assert opts!(header_limit: @book)[:handler_options].header_limit == @book
+    assert opts!(header_limit: @book + 1)[:handler_options].header_limit == @book + 1
+    assert opts!(header_limit: 32_768)[:handler_options].header_limit == 32_768
+    assert opts!(header_limit: 0xFFFFFFFFFFFFFFFF)[:handler_options].header_limit ==
+             0xFFFFFFFFFFFFFFFF
     assert opts!(body_limit: 0)[:handler_options].body_limit == 0
     assert opts!(body_limit: 0xFFFFFFFF)[:handler_options].body_limit == 0xFFFFFFFF
   end
@@ -110,6 +119,31 @@ defmodule MuroPlug.LimitsTest do
 
     # Still under the book's 16384, so only the listener's limit refuses it.
     assert request(port, finished_header(limit + 50)).status == 431
+  end
+
+  test "a header limit above 16384 accepts the exact block and refuses one byte past" do
+    limit = 32_768
+    port = serve({Probe, self()}, header_limit: limit, http2: false)
+
+    assert request(port, finished_header(limit)).status == 200
+    assert request(port, finished_header(limit + 1)).status == 431
+    assert request(port, request_line_over(limit)).status == 414
+  end
+
+  test "a header limit above 16384 scans a SP past the old 16384 window" do
+    limit = 32_768
+    port = serve({Probe, self()}, header_limit: limit, http2: false)
+    s = connect(port)
+    # No LF. The SP sits past 16384 and inside the configured window,
+    # so the book's cap is 414. A scan of only the first 16384 bytes
+    # would see tchars and answer 501.
+    body =
+      String.duplicate("a", 20_000) <> " " <> String.duplicate("a", limit - 20_000)
+
+    assert byte_size(body) == limit + 1
+    :ok = :gen_tcp.send(s, body)
+    assert {:ok, %{status: 414}, ""} = read(s)
+    assert closed?(s)
   end
 
   test "a configured body limit below 16384 buffers the exact length and streams one byte past" do

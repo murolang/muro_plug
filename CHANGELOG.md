@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+* `:header_limit` accepts values above 16_384, in `1..2^64-1`.
+  Zero, negatives, and non-integers are still rejected. The handler
+  passes the configured limit to `stepFactHl` on the accepted fact
+  and every later fact, so the book decides the cap above and below
+  16384. A block of exactly the limit is accepted. One byte past is
+  the book's cap status (431, 414, 400, or 501). The default stays
+  16_384. `:body_limit` is unchanged and is still applied by the host.
+  The connection buffers the header block up to the configured limit.
+  The re-emitted `lib/muro_plug/step.ex` comes from a muro_http that
+  contains `stepFactHl`, not from Hex muro_http 0.3.5. Releasing
+  muro_plug requires a muro_http release with that runtime header
+  limit first. `mix.exs` stays `{:muro_http, "~> 0.3.5"}` and the
+  package version stays 0.3.0.
 * Drain in-flight HTTP/2 streams on orderly server shutdown instead of
   cutting them off: `MuroPlug.H2.Connection.drain/1` queues `GOAWAY`
   (`NO_ERROR`) with the highest accepted stream id and refuses new
