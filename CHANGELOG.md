@@ -10,11 +10,9 @@
   the book's cap status (431, 414, 400, or 501). The default stays
   16_384. `:body_limit` is unchanged and is still applied by the host.
   The connection buffers the header block up to the configured limit.
-  The re-emitted `lib/muro_plug/step.ex` comes from a muro_http that
-  contains `stepFactHl`, not from Hex muro_http 0.3.5. Releasing
-  muro_plug requires a muro_http release with that runtime header
-  limit first. `mix.exs` stays `{:muro_http, "~> 0.3.5"}` and the
-  package version stays 0.3.0.
+  The re-emitted `lib/muro_plug/step.ex` also includes the linear
+  incremental header path from muro-http #114 (avoiding request-line
+  parsing on incomplete header reads).
 
 ## 0.3.0 - 2026-12-20
 
