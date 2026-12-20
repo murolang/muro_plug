@@ -583,6 +583,8 @@ defmodule MuroPlug.Handler do
   def handle_close(socket, state), do: _ = finish_request(state, socket, %{error: :closed})
 
   @impl ThousandIsland.Handler
+  def handle_shutdown(_socket, %Session{} = session), do: Session.terminate(session)
+
   def handle_shutdown(socket, %Connection{} = ws) do
     _ = Connection.handle_shutdown(socket, ws)
     :ok

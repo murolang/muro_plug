@@ -324,8 +324,9 @@ For HTTP/2 (`MuroPlug.H2.Session`):
 * New streams above that `last_stream_id` are refused with
   `RST_STREAM` (`REFUSED_STREAM`) without invoking the Plug or
   starting a request span.
-* An idle HTTP/2 connection writes `GOAWAY` (`NO_ERROR`) and closes at
-  once without waiting out `:idle_timeout`.
+* An idle HTTP/2 connection (no open streams or running Plugs) writes
+  `GOAWAY` (`NO_ERROR`) and closes at once without waiting out
+  `:idle_timeout`.
 * Streams that do not finish within `:shutdown_timeout` are forcibly
   stopped when Thousand Island kills the connection process (and its
   linked stream workers). Like HTTP/1.1 connections killed on timeout,

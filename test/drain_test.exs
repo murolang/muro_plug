@@ -34,11 +34,15 @@ defmodule MuroPlug.DrainTest do
           send_resp(conn, 200, body <> String.duplicate("x", 40_000 - byte_size(body)))
 
         "/linger" ->
-          conn = send_resp(conn, 200, "lingered")
           send(opts[:test], {:lingering, self()})
 
           receive do
-            :go -> conn
+            :send ->
+              conn = send_resp(conn, 200, "lingered")
+
+              receive do
+                :go -> conn
+              end
           end
 
         "/next" ->
@@ -357,12 +361,13 @@ defmodule MuroPlug.DrainTest do
     end
 
     test "a Plug lingering after send_resp does not block idle_timeout outside shutdown" do
-      {server, port} = start_server(idle_timeout: 150)
+      {server, port} = start_server(idle_timeout: 200)
       c = H2Raw.connect(port)
       c = H2Raw.headers(c, 1, H2Raw.get_fields("/linger"), end_stream: true)
-      assert {:ok, %{status: 200, body: "lingered"}, c} = H2Raw.response(c, 1)
       assert_receive {:lingering, worker}, 2_000
       mon = Process.monitor(worker)
+      send(worker, :send)
+      assert {:ok, %{status: 200, body: "lingered"}, c} = H2Raw.response(c, 1)
 
       assert {:closed, frames, _} = H2Raw.drain(c, [], 2_000)
       assert H2Raw.goaway_code(frames) == 0
@@ -375,9 +380,10 @@ defmodule MuroPlug.DrainTest do
       {server, port} = start_server(idle_timeout: 30_000)
       c = H2Raw.connect(port)
       c = H2Raw.headers(c, 1, H2Raw.get_fields("/linger"), end_stream: true)
-      assert {:ok, %{status: 200, body: "lingered"}, c} = H2Raw.response(c, 1)
       assert_receive {:lingering, worker}, 2_000
       mon = Process.monitor(worker)
+      send(worker, :send)
+      assert {:ok, %{status: 200, body: "lingered"}, c} = H2Raw.response(c, 1)
 
       :ok = H2Raw.goaway(c, 0, 0)
       assert {:closed, _, _} = H2Raw.drain(c, [], 2_000)
