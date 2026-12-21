@@ -75,7 +75,7 @@ Options (`MuroPlug.child_spec/1`, and the endpoint's `:http` and
 `:https` lists): `:plug`, `:scheme` (`:http` default, or `:https`),
 `:port` (default 4000 for `:http`, 4040 for `:https`), `:ip`,
 `:max_body` (the book's `max`, default 8_000_000), `:header_limit`
-(HTTP/1.1 header block, default 16_384), `:body_limit` (HTTP/1.1
+(HTTP/1.1 header block, default 16_384, range `1..2^64-1`), `:body_limit` (HTTP/1.1
 buffered body, default 16_384), `:idle_timeout` (default 60_000 ms),
 `:compress` (default `false`; `true` or keyword list for HTTP/1.1 and
 HTTP/2 response compression), `:http2` (default `true`),
@@ -97,7 +97,7 @@ top-level ones override them. `:ssl` is started before the listener.
 Unknown top-level options, a bad `:scheme`, a missing key or
 certificate, a missing file, other ALPN protocol lists, an invalid
 `:compress`, `:http2`, or `:http2_options`, a `:header_limit` outside
-`1..16_384`, a `:body_limit` outside `0..2^32-1`, or TLS options with
+`1..2^64-1`, a `:body_limit` outside `0..2^32-1`, or TLS options with
 `scheme: :http` (top-level or in `:transport_options`) raise
 `ArgumentError`.
 
@@ -392,7 +392,7 @@ A WebSocket still closes with status 1001.
 ## How it fits together
 
 ```
-socket event ──fact──▶ MuroPlug.Step.stepFact (emitted step.muro)
+socket event ──fact──▶ MuroPlug.Step.stepFactHl (emitted step.muro)
                               │ Out
                               ▼
 MuroPlug.Handler: read more │ owe 400/413/414/417/431/501 and close
@@ -449,12 +449,13 @@ upgrade_adapter(:websocket) ──▶ MuroPlug.Ws.Upgrade (ws/upgrade.muro)
   501 when every byte is tchar, and 400 otherwise. 431 is the status
   when the request line fit and the header block ran past the limit.
   muro-http #84 puts `headerLimit` and `bodyLimit` in `limits.muro`,
-  both 16384. The step folds those constants in. The `:header_limit`
-  option can only lower the header block limit (`1..16_384`), because
-  the emitted step folds the 16384 constant in; a header block past
-  16384 needs a book change and a re-emit. A `:body_limit` other
-  than 16384, and a lower `:header_limit`, are applied by the host
-  around the emitted step.
+  both 16384. `:header_limit` (default `16_384`, range `1..2^64-1`)
+  is passed to `stepFactHl`, so the book applies the same cap above
+  and below 16384. A block of that many bytes is still legal. One
+  byte past it is the book's cap status. The connection buffers the
+  header block up to the configured limit. A `:body_limit` other
+  than 16384 is still applied by the host around the emitted step,
+  because `bodyLimit` stays a constant in the book.
   Hex muro `0.28.9` is locked (`{:muro, "~> 0.28.9"}` in `mix.exs`,
   `muro: "0.28.9"` in `muro.exs`, and `mix.lock` names that release).
   That compiler drops in-range U64 masks, lifts byte folds to private

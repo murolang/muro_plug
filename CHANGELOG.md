@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+* `:header_limit` accepts values above 16_384, in `1..2^64-1`.
+  Zero, negatives, and non-integers are still rejected. The handler
+  passes the configured limit to `stepFactHl` on the accepted fact
+  and every later fact, so the book decides the cap above and below
+  16384. A block of exactly the limit is accepted. One byte past is
+  the book's cap status (431, 414, 400, or 501). The default stays
+  16_384. `:body_limit` is unchanged and is still applied by the host.
+  The connection buffers the header block up to the configured limit.
+  The re-emitted `lib/muro_plug/step.ex` also includes the linear
+  incremental header path from muro-http #114 (avoiding request-line
+  parsing on incomplete header reads).
+
 ## 0.3.0 - 2026-12-20
 
 * Add opt-in HTTP response compression (`:compress`, `false` by default)

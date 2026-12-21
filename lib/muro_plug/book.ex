@@ -59,12 +59,23 @@ defmodule MuroPlug.Book do
   The carried deadline is always 0, so the book arms `now + idle` on
   each read. Thousand Island's `read_timeout` is that same idle budget
   and delivers the NOW fact (MuroPlug.Handler.handle_timeout/2), so
-  the book's `wake` is not re-armed by the host.
+  the book's `wake` is not re-armed by the host. `cfg.header_limit`
+  is the header cap passed to `stepFactHl`.
   """
   @spec step(st(), atom(), binary(), map(), non_neg_integer(), non_neg_integer()) :: out()
   def step(st, fact, buf, cfg, n \\ 0, owed \\ 0) when is_binary(buf) do
     st
-    |> Step.stepFact(code(fact), buf, cfg.max_body, n, owed, now(), 0, cfg.idle)
+    |> Step.stepFactHl(
+      code(fact),
+      buf,
+      cfg.max_body,
+      n,
+      owed,
+      now(),
+      0,
+      cfg.idle,
+      cfg.header_limit
+    )
     |> out()
   end
 
