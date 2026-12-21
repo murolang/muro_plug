@@ -39,7 +39,7 @@ defmodule MuroPlug.MixProject do
   defp deps do
     [
       {:muro, "~> 0.28.9"},
-      {:muro_http, "~> 0.3.5", runtime: false},
+      {:muro_http, "~> 0.3.6", runtime: false},
       {:thousand_island, "~> 1.0"},
       {:plug, "~> 1.16"},
       {:telemetry, "~> 1.0"},
