@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.1 - 2026-12-24
+
 * `:header_limit` accepts values above 16_384, in `1..2^64-1`.
   Zero, negatives, and non-integers are still rejected. The handler
   passes the configured limit to `stepFactHl` on the accepted fact
@@ -13,6 +15,12 @@
   The re-emitted `lib/muro_plug/step.ex` also includes the linear
   incremental header path from muro-http #114 (avoiding request-line
   parsing on incomplete header reads).
+* Re-emit the generated modules with muro 0.28.40. That compiler's
+  Elixir emitter includes the pure-BEAM FoldFast speedups from muro
+  0.28.27: literal scan patterns cached in `:persistent_term`, short
+  character-class scans as sub-binary clauses, and multi-field fold
+  accumulators passed as separate arguments. Require muro `~> 0.28.40`
+  (`muro: "0.28.40"` in `muro.exs`).
 
 ## 0.3.0 - 2026-12-20
 

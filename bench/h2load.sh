@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# HTTP/2 and HTTP/1.1 hello-world with h2load: muro_plug vs Bandit.
+# HTTP/2 and HTTP/1.1 hello-world with h2load: muro_plug vs Bandit vs Cowboy.
 #
 # The same BenchHello.Plug answers every request. Each server is booted
 # fresh for every run (MIX_ENV=prod, pinned with taskset), given a
 # discarded warmup, then measured with h2load -c 64 -t 4 -D 10. Runs are
 # interleaved across servers, and the median of BENCH_RUNS is reported.
 #
-#   bench/h2load.sh                       # every protocol, muro_plug and Bandit
-#   BENCH_SERVERS="muro bandit" BENCH_PROTOS="tls-h2-m100 h2c-m100" bench/h2load.sh
+#   bench/h2load.sh                       # every protocol, muro_plug, Bandit, and Cowboy
+#   BENCH_SERVERS="muro bandit cowboy" BENCH_PROTOS="tls-h2-m100 h2c-m100" bench/h2load.sh
 #
 # BENCH_TREES names extra muro_plug checkouts to compare, as label=path
 # pairs, e.g. BENCH_TREES="before=/path/to/old/muro_plug". Each checkout
 # needs this bench/ directory (bench/lib, bench/config, bench/mix.exs).
-# The tree this script lives in is the label "muro" and Bandit is "bandit".
+# The tree this script lives in is the label "muro". "bandit" and
+# "cowboy" are that same tree with BENCH_SERVER set. Any other label is
+# started as muro_plug.
 #
 # Needs h2load (nghttp2), openssl and taskset. H2LOAD names the binary.
 set -euo pipefail
@@ -29,7 +31,7 @@ SERVER_CPUS="${BENCH_SERVER_CPUS:-0-3}"
 LOAD_CPUS="${BENCH_LOAD_CPUS:-4-7}"
 OUT="${BENCH_OUT:-/tmp/h2load-bench}"
 PROTOS="${BENCH_PROTOS:-tls-h2-m1 tls-h2-m100 h2c-m1 h2c-m100 tls-h1 h1}"
-SERVERS="${BENCH_SERVERS:-muro bandit}"
+SERVERS="${BENCH_SERVERS:-muro bandit cowboy}"
 TREES="${BENCH_TREES:-}"
 
 export MIX_ENV=prod
@@ -39,6 +41,7 @@ mkdir -p "$OUT"
 declare -A DIRS
 DIRS[muro]="$ROOT"
 DIRS[bandit]="$ROOT"
+DIRS[cowboy]="$ROOT"
 for pair in $TREES; do
   DIRS["${pair%%=*}"]="${pair#*=}/bench"
 done
@@ -52,9 +55,15 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
   -nodes -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
   -keyout "$OUT/server.key" -out "$OUT/server.pem" >/dev/null 2>&1
 
+declare -A COMPILED
 for label in "${!DIRS[@]}"; do
-  echo "compiling $label (${DIRS[$label]})"
-  (cd "${DIRS[$label]}" && mix deps.get >/dev/null && mix compile >/dev/null)
+  dir="${DIRS[$label]}"
+  if [[ -n "${COMPILED[$dir]+x}" ]]; then
+    continue
+  fi
+  COMPILED[$dir]=1
+  echo "compiling $dir"
+  (cd "$dir" && mix deps.get >/dev/null && mix compile >/dev/null)
 done
 
 SERVER_PID=""
@@ -73,8 +82,11 @@ stop_server() {
 trap stop_server EXIT
 
 start_server() {
-  local label="$1" scheme="$2" server="$1"
-  [[ "$label" == bandit ]] || server=muro
+  local label="$1" scheme="$2" server
+  case "$label" in
+    bandit|cowboy) server="$label" ;;
+    *) server=muro ;;
+  esac
   stop_server
   (cd "${DIRS[$label]}" &&
     BENCH_SERVER="$server" BENCH_MODE=plug BENCH_PORT="$PORT" BENCH_SCHEME="$scheme" \
