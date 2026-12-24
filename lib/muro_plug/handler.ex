@@ -92,6 +92,10 @@ defmodule MuroPlug.Handler do
   @fact_failed 5
   @fact_now 6
 
+  # See `MuroPlug.Hibernate`. False on OTP 27, where the keep-alive
+  # loop must not call `:erlang.hibernate/3`.
+  @can_hibernate function_exported?(:erlang, :hibernate, 0)
+
   @impl ThousandIsland.Handler
   def handle_connection(socket, opts) do
     peer = peer_data(socket)
@@ -167,7 +171,8 @@ defmodule MuroPlug.Handler do
         sock_port: sock.port,
         base_meta_11: base_meta_11,
         base_meta_10: base_meta_10,
-        tags: nil
+        tags: nil,
+        hibernate_after: Map.get(opts, :hibernate_after, :infinity)
       }
 
       state = %{
@@ -216,7 +221,8 @@ defmodule MuroPlug.Handler do
       http2: opts.http2,
       compress: Map.get(opts, :compress),
       peer: peer,
-      sock: sock
+      sock: sock,
+      hibernate_after: Map.get(opts, :hibernate_after, :infinity)
     }
 
     Session.serve(socket, opts, data)
@@ -249,6 +255,7 @@ defmodule MuroPlug.Handler do
         parent = parent_pid()
         raw = socket.socket
         ctx = %{state.ctx | tags: tags}
+        hib = ctx.hibernate_after
         idle = ctx.cfg.idle
         timer = arm_idle_timer(idle)
 
@@ -262,12 +269,12 @@ defmodule MuroPlug.Handler do
         if initial_data != <<>> do
           case on_bytes(initial_data, socket, state) do
             {:continue, %{active: true} = state} ->
-              h1_loop(socket, state, parent, raw, tags, idle, timer)
+              h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
 
             {:continue, state} ->
               case Socket.setopts(socket, active: @active_n) do
                 :ok ->
-                  h1_loop(socket, %{state | active: true}, parent, raw, tags, idle, timer)
+                  h1_loop(socket, %{state | active: true}, parent, raw, tags, idle, timer, hib)
 
                 {:error, _} ->
                   cancel_idle_timer(timer)
@@ -279,7 +286,7 @@ defmodule MuroPlug.Handler do
               other
           end
         else
-          h1_loop(socket, state, parent, raw, tags, idle, timer)
+          h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
         end
 
       {:error, _} ->
@@ -307,20 +314,72 @@ defmodule MuroPlug.Handler do
          state,
          parent,
          raw,
+         tags,
+         idle,
+         timer,
+         hib
+       ) do
+    # An idle keep-alive connection (no request in progress, nothing
+    # buffered) hibernates once no message has arrived for `hib` ms.
+    # `hibernate_h1/8` calls `:erlang.hibernate/0`, which keeps this
+    # stack, so the tuple the loop returns still reaches Thousand
+    # Island. While a request is in progress, or on OTP 27, the plain
+    # receive is kept.
+    if @can_hibernate and hib != :infinity and state.req_at == nil and state.buf == <<>> do
+      receive do
+        msg ->
+          h1_message(msg, socket, state, parent, raw, tags, idle, timer, hib)
+      after
+        hib ->
+          hibernate_h1(socket, state, parent, raw, tags, idle, timer, hib)
+      end
+    else
+      receive do
+        msg ->
+          h1_message(msg, socket, state, parent, raw, tags, idle, timer, hib)
+      end
+    end
+  end
+
+  # The call in `h1_loop/8` is compiled on OTP 27 too, so this clause
+  # exists on every OTP and is reached only when `@can_hibernate` is
+  # true. OTP 27 has no `:erlang.hibernate/0`. `apply/3` keeps that
+  # missing BIF out of this build. The loop never calls it there.
+  if @can_hibernate do
+    # Suspended here, `process_info` reports this function. The call is
+    # not a tail call, so the frames under `h1_loop/8` stay in place.
+    defp hibernate_h1(socket, state, parent, raw, tags, idle, timer, hib) do
+      :erlang.hibernate()
+      h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
+    end
+  else
+    defp hibernate_h1(socket, state, parent, raw, tags, idle, timer, hib) do
+      apply(:erlang, :hibernate, [])
+      h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
+    end
+  end
+
+  defp h1_message(
+         msg,
+         socket,
+         state,
+         parent,
+         raw,
          {data_tag, closed_tag, error_tag, passive_tag} = tags,
          idle,
-         timer
+         timer,
+         hib
        ) do
-    receive do
+    case msg do
       {^data_tag, ^raw, data} ->
         case on_bytes(data, socket, state) do
           {:continue, %{active: true} = state} ->
-            h1_loop(socket, state, parent, raw, tags, idle, timer)
+            h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
 
           {:continue, state} ->
             case Socket.setopts(socket, active: @active_n) do
               :ok ->
-                h1_loop(socket, %{state | active: true}, parent, raw, tags, idle, timer)
+                h1_loop(socket, %{state | active: true}, parent, raw, tags, idle, timer, hib)
 
               {:error, _} ->
                 cancel_idle_timer(timer)
@@ -335,7 +394,7 @@ defmodule MuroPlug.Handler do
       {^passive_tag, ^raw} ->
         case Socket.setopts(socket, active: @active_n) do
           :ok ->
-            h1_loop(socket, state, parent, raw, tags, idle, timer)
+            h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
 
           {:error, _} ->
             cancel_idle_timer(timer)
@@ -343,7 +402,7 @@ defmodule MuroPlug.Handler do
         end
 
       {:plug_conn, :sent} ->
-        h1_loop(socket, state, parent, raw, tags, idle, timer)
+        h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
 
       :muro_h1_idle ->
         elapsed =
@@ -357,7 +416,7 @@ defmodule MuroPlug.Handler do
           {:error, :timeout, state}
         else
           new_timer = Process.send_after(self(), :muro_h1_idle, max(idle - elapsed, 1))
-          h1_loop(socket, state, parent, raw, tags, idle, new_timer)
+          h1_loop(socket, state, parent, raw, tags, idle, new_timer, hib)
         end
 
       {^closed_tag, ^raw} ->
@@ -384,11 +443,11 @@ defmodule MuroPlug.Handler do
           parent,
           __MODULE__,
           [],
-          {socket, state, raw, tags, idle, timer}
+          {socket, state, raw, tags, idle, timer, hib}
         )
 
       _other ->
-        h1_loop(socket, state, parent, raw, tags, idle, timer)
+        h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
     end
   end
 
@@ -401,11 +460,11 @@ defmodule MuroPlug.Handler do
   end
 
   @doc false
-  def system_continue(parent, _debug, {socket, state, raw, tags, idle, timer}),
-    do: h1_loop(socket, state, parent, raw, tags, idle, timer)
+  def system_continue(parent, _debug, {socket, state, raw, tags, idle, timer, hib}),
+    do: h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
 
   @doc false
-  def system_terminate(reason, _parent, _debug, {socket, state, _raw, _tags, _idle, timer}) do
+  def system_terminate(reason, _parent, _debug, {socket, state, _raw, _tags, _idle, timer, _hib}) do
     cancel_idle_timer(timer)
     _ = handle_shutdown(socket, state)
     _ = Socket.close(socket)
@@ -416,12 +475,13 @@ defmodule MuroPlug.Handler do
   def system_code_change(misc, _module, _old_vsn, _extra), do: {:ok, misc}
 
   @doc false
-  def system_get_state({socket, state, _raw, _tags, _idle, _timer}), do: {:ok, {socket, state}}
+  def system_get_state({socket, state, _raw, _tags, _idle, _timer, _hib}),
+    do: {:ok, {socket, state}}
 
   @doc false
-  def system_replace_state(fun, {socket, state, raw, tags, idle, timer}) do
+  def system_replace_state(fun, {socket, state, raw, tags, idle, timer, hib}) do
     {new_socket, new_state} = fun.({socket, state})
-    {:ok, {new_socket, new_state}, {new_socket, new_state, raw, tags, idle, timer}}
+    {:ok, {new_socket, new_state}, {new_socket, new_state, raw, tags, idle, timer, hib}}
   end
 
   @impl ThousandIsland.Handler

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+* Idle connections hibernate. A new `:hibernate_after` option sets how
+  many milliseconds a connection process may sit idle before it
+  hibernates, which garbage collects it and shrinks its heap to a
+  minimum. It defaults to `15_000`, and `:infinity` disables it. It
+  applies to idle WebSocket connections and to idle HTTP/1.1 keep-alive
+  and HTTP/2 connections with no open stream, and never runs while a
+  connection is busy. WebSocket connections hibernate through
+  GenServer. The HTTP/1.1 and HTTP/2 loops call `:erlang.hibernate/0`
+  on OTP 28 and newer, which keeps the call stack so a later close,
+  idle timeout, socket error, or WebSocket upgrade still returns to
+  Thousand Island. OTP 27 has no `:erlang.hibernate/0`, so those two
+  loops do not hibernate. Before, an idle WebSocket kept the heap it grew
+  to while busy (several MB after a LiveView mount) until it closed. A
+  `hibernate_after` in
+  `thousand_island_options: [genserver_options: ...]` wins over this
+  option, and the other `:genserver_options` are kept.
+
 ## 0.3.1 - 2026-12-24
 
 * `:header_limit` accepts values above 16_384, in `1..2^64-1`.

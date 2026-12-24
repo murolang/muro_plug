@@ -25,6 +25,10 @@ defmodule MuroPlug.H2.Session do
   alias MuroPlug.{HTTP, Telemetry}
   alias ThousandIsland.Socket
 
+  # See `MuroPlug.Hibernate`. False on OTP 27, where this loop must not
+  # call `:erlang.hibernate/3`.
+  @can_hibernate function_exported?(:erlang, :hibernate, 0)
+
   @max_batch 64
   @active_n 100
 
@@ -41,6 +45,9 @@ defmodule MuroPlug.H2.Session do
     :seen,
     :base_meta,
     compress: nil,
+    # Milliseconds an idle connection (no open stream) waits with no
+    # message before hibernating; `:infinity` disables it.
+    hibernate_after: :infinity,
     auth_cache: nil,
     workers: %{},
     sids: %{},
@@ -96,9 +103,59 @@ defmodule MuroPlug.H2.Session do
          %__MODULE__{} = s,
          parent,
          raw,
+         tags
+       ) do
+    # An idle connection with no open stream hibernates once no message
+    # has arrived for `hibernate_after` ms. `hibernate_h2/5` calls
+    # `:erlang.hibernate/0`, which keeps this stack, so
+    # `{:close, session}` and `{:error, reason, session}` still reach
+    # Thousand Island, which runs `terminate/1`. On OTP 27 the plain
+    # receive is kept.
+    hib = s.hibernate_after
+
+    if @can_hibernate and hib != :infinity and quiet?(s) do
+      receive do
+        msg ->
+          loop_message(msg, socket, s, parent, raw, tags)
+      after
+        hib ->
+          hibernate_h2(socket, s, parent, raw, tags)
+      end
+    else
+      receive do
+        msg ->
+          loop_message(msg, socket, s, parent, raw, tags)
+      end
+    end
+  end
+
+  # The call in `loop/5` is compiled on OTP 27 too, so this clause
+  # exists on every OTP and is reached only when `@can_hibernate` is
+  # true. OTP 27 has no `:erlang.hibernate/0`. `apply/3` keeps that
+  # missing BIF out of this build. The loop never calls it there.
+  if @can_hibernate do
+    # Suspended here, `process_info` reports this function. The call is
+    # not a tail call, so the frames under `loop/5` stay in place.
+    defp hibernate_h2(socket, s, parent, raw, tags) do
+      :erlang.hibernate()
+      loop(socket, s, parent, raw, tags)
+    end
+  else
+    defp hibernate_h2(socket, s, parent, raw, tags) do
+      apply(:erlang, :hibernate, [])
+      loop(socket, s, parent, raw, tags)
+    end
+  end
+
+  defp loop_message(
+         msg,
+         socket,
+         %__MODULE__{} = s,
+         parent,
+         raw,
          {data_tag, closed_tag, error_tag, passive_tag} = tags
        ) do
-    receive do
+    case msg do
       {^data_tag, ^raw, data} ->
         case flush(socket, %{s | conn: Connection.input(s.conn, data), seen: now()}) do
           {:continue, s} -> loop(socket, s, parent, raw, tags)
@@ -228,7 +285,8 @@ defmodule MuroPlug.H2.Session do
       idle: cfg.idle,
       seen: now(),
       base_meta: base_meta,
-      compress: Map.get(opts, :compress)
+      compress: Map.get(opts, :compress),
+      hibernate_after: Map.get(opts, :hibernate_after, :infinity)
     }
 
     session = arm(session)
