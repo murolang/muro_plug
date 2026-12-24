@@ -156,7 +156,13 @@ defmodule MuroPlug do
       its heap to a minimum. Defaults to `15_000`; `:infinity` disables
       hibernation. It applies to idle WebSocket connections and to idle
       HTTP/1.1 keep-alive and HTTP/2 connections, and never runs while a
-      connection is busy. A `hibernate_after` in
+      connection is busy. WebSocket connections hibernate through
+      GenServer on every OTP this library supports. The HTTP/1.1 and
+      HTTP/2 loops call `:erlang.hibernate/0` (OTP 28 and newer) so the
+      call stack stays and a later close, idle timeout, socket error, or
+      WebSocket upgrade still returns to Thousand Island. OTP 27 has no
+      `:erlang.hibernate/0`, so those two loops do not hibernate there.
+      A `hibernate_after` in
       `thousand_island_options: [genserver_options: ...]` wins over this
       option, and the other `:genserver_options` are kept.
     * `:id` — supervisor child id (`child_spec/1` only). Defaults to
@@ -365,9 +371,10 @@ defmodule MuroPlug do
   # The connection processes' hibernation delay: `:hibernate_after`, or
   # a `hibernate_after` inside `thousand_island_options`
   # `:genserver_options`, which wins. The dedicated HTTP/1.1 and HTTP/2
-  # receive loops read it from `handler_options`; WebSocket connections
-  # (back in Thousand Island's `GenServer` loop) get it through
-  # `genserver_options`.
+  # receive loops read it from `handler_options` and hibernate with
+  # `:erlang.hibernate/0` when that BIF exists (OTP 28 and newer).
+  # WebSocket connections (back in Thousand Island's `GenServer` loop)
+  # get it through `genserver_options` on every supported OTP.
   defp hibernate_after!(opts, ti) do
     gs = Keyword.get(ti, :genserver_options, [])
 

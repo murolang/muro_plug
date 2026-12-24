@@ -92,6 +92,10 @@ defmodule MuroPlug.Handler do
   @fact_failed 5
   @fact_now 6
 
+  # See `MuroPlug.Hibernate`. False on OTP 27, where the keep-alive
+  # loop must not call `:erlang.hibernate/3`.
+  @can_hibernate function_exported?(:erlang, :hibernate, 0)
+
   @impl ThousandIsland.Handler
   def handle_connection(socket, opts) do
     peer = peer_data(socket)
@@ -317,25 +321,17 @@ defmodule MuroPlug.Handler do
        ) do
     # An idle keep-alive connection (no request in progress, nothing
     # buffered) hibernates once no message has arrived for `hib` ms.
-    # While a request is in progress the plain receive is kept.
-    if hib != :infinity and state.req_at == nil and state.buf == <<>> do
+    # `hibernate_h1/8` calls `:erlang.hibernate/0`, which keeps this
+    # stack, so the tuple the loop returns still reaches Thousand
+    # Island. While a request is in progress, or on OTP 27, the plain
+    # receive is kept.
+    if @can_hibernate and hib != :infinity and state.req_at == nil and state.buf == <<>> do
       receive do
         msg ->
           h1_message(msg, socket, state, parent, raw, tags, idle, timer, hib)
       after
         hib ->
-          :erlang.garbage_collect()
-
-          :erlang.hibernate(__MODULE__, :h1_hibernated, [
-            socket,
-            state,
-            parent,
-            raw,
-            tags,
-            idle,
-            timer,
-            hib
-          ])
+          hibernate_h1(socket, state, parent, raw, tags, idle, timer, hib)
       end
     else
       receive do
@@ -345,11 +341,14 @@ defmodule MuroPlug.Handler do
     end
   end
 
-  @doc false
-  # Resumed by `:erlang.hibernate/3` with the message that woke the
-  # process still in the mailbox.
-  def h1_hibernated(socket, state, parent, raw, tags, idle, timer, hib),
-    do: h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
+  if @can_hibernate do
+    # Suspended here, `process_info` reports this function. The call is
+    # not a tail call, so the frames under `h1_loop/8` stay in place.
+    defp hibernate_h1(socket, state, parent, raw, tags, idle, timer, hib) do
+      :erlang.hibernate()
+      h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
+    end
+  end
 
   defp h1_message(
          msg,

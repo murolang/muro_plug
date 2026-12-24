@@ -25,6 +25,10 @@ defmodule MuroPlug.H2.Session do
   alias MuroPlug.{HTTP, Telemetry}
   alias ThousandIsland.Socket
 
+  # See `MuroPlug.Hibernate`. False on OTP 27, where this loop must not
+  # call `:erlang.hibernate/3`.
+  @can_hibernate function_exported?(:erlang, :hibernate, 0)
+
   @max_batch 64
   @active_n 100
 
@@ -102,17 +106,20 @@ defmodule MuroPlug.H2.Session do
          tags
        ) do
     # An idle connection with no open stream hibernates once no message
-    # has arrived for `hibernate_after` ms.
+    # has arrived for `hibernate_after` ms. `hibernate_h2/5` calls
+    # `:erlang.hibernate/0`, which keeps this stack, so
+    # `{:close, session}` and `{:error, reason, session}` still reach
+    # Thousand Island, which runs `terminate/1`. On OTP 27 the plain
+    # receive is kept.
     hib = s.hibernate_after
 
-    if hib != :infinity and quiet?(s) do
+    if @can_hibernate and hib != :infinity and quiet?(s) do
       receive do
         msg ->
           loop_message(msg, socket, s, parent, raw, tags)
       after
         hib ->
-          :erlang.garbage_collect()
-          :erlang.hibernate(__MODULE__, :h2_hibernated, [socket, s, parent, raw, tags])
+          hibernate_h2(socket, s, parent, raw, tags)
       end
     else
       receive do
@@ -122,10 +129,14 @@ defmodule MuroPlug.H2.Session do
     end
   end
 
-  @doc false
-  # Resumed by `:erlang.hibernate/3` with the message that woke the
-  # process still in the mailbox.
-  def h2_hibernated(socket, s, parent, raw, tags), do: loop(socket, s, parent, raw, tags)
+  if @can_hibernate do
+    # Suspended here, `process_info` reports this function. The call is
+    # not a tail call, so the frames under `loop/5` stay in place.
+    defp hibernate_h2(socket, s, parent, raw, tags) do
+      :erlang.hibernate()
+      loop(socket, s, parent, raw, tags)
+    end
+  end
 
   defp loop_message(
          msg,
