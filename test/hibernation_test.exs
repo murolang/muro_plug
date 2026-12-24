@@ -364,7 +364,9 @@ defmodule MuroPlug.HibernationTest do
       assert {:text, "held 300000", <<>>} = next(s)
       Process.sleep(300)
 
-      assert current_function(pid) == {:gen_server, :loop, 5}
+      # OTP 28 and 29 wait in gen_server:loop/5. OTP 27 waits in loop/7.
+      assert current_function(pid) in [{:gen_server, :loop, 5}, {:gen_server, :loop, 7}]
+      refute hibernated?(pid, @hibernated)
       assert memory(pid) > 1_000_000
     end
 
@@ -385,7 +387,9 @@ defmodule MuroPlug.HibernationTest do
       assert {:text, "held 300000", <<>>} = next(s)
       Process.sleep(300)
 
-      assert current_function(pid) == {:gen_server, :loop, 5}
+      # OTP 28 and 29 wait in gen_server:loop/5. OTP 27 waits in loop/7.
+      assert current_function(pid) in [{:gen_server, :loop, 5}, {:gen_server, :loop, 7}]
+      refute hibernated?(pid, @hibernated)
       assert memory(pid) > 1_000_000
     end
   end

@@ -341,11 +341,20 @@ defmodule MuroPlug.Handler do
     end
   end
 
+  # The call in `h1_loop/8` is compiled on OTP 27 too, so this clause
+  # exists on every OTP and is reached only when `@can_hibernate` is
+  # true. OTP 27 has no `:erlang.hibernate/0`. `apply/3` keeps that
+  # missing BIF out of this build. The loop never calls it there.
   if @can_hibernate do
     # Suspended here, `process_info` reports this function. The call is
     # not a tail call, so the frames under `h1_loop/8` stay in place.
     defp hibernate_h1(socket, state, parent, raw, tags, idle, timer, hib) do
       :erlang.hibernate()
+      h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
+    end
+  else
+    defp hibernate_h1(socket, state, parent, raw, tags, idle, timer, hib) do
+      apply(:erlang, :hibernate, [])
       h1_loop(socket, state, parent, raw, tags, idle, timer, hib)
     end
   end
