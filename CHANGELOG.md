@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+* Idle connections hibernate. A new `:hibernate_after` option sets how
+  many milliseconds a connection process may sit idle before it
+  hibernates, which garbage collects it and shrinks its heap to a
+  minimum. It defaults to `15_000`, and `:infinity` disables it. It
+  applies to idle WebSocket connections and to idle HTTP/1.1 keep-alive
+  and HTTP/2 connections with no open stream, and never runs while a
+  connection is busy. Before, an idle WebSocket kept the heap it grew
+  to while busy (several MB after a LiveView mount) until it closed. A
+  `hibernate_after` in
+  `thousand_island_options: [genserver_options: ...]` wins over this
+  option, and the other `:genserver_options` are kept.
+
 ## 0.3.1 - 2026-12-24
 
 * `:header_limit` accepts values above 16_384, in `1..2^64-1`.

@@ -41,6 +41,9 @@ defmodule MuroPlug.H2.Session do
     :seen,
     :base_meta,
     compress: nil,
+    # Milliseconds an idle connection (no open stream) waits with no
+    # message before hibernating; `:infinity` disables it.
+    hibernate_after: :infinity,
     auth_cache: nil,
     workers: %{},
     sids: %{},
@@ -96,9 +99,43 @@ defmodule MuroPlug.H2.Session do
          %__MODULE__{} = s,
          parent,
          raw,
+         tags
+       ) do
+    # An idle connection with no open stream hibernates once no message
+    # has arrived for `hibernate_after` ms.
+    hib = s.hibernate_after
+
+    if hib != :infinity and quiet?(s) do
+      receive do
+        msg ->
+          loop_message(msg, socket, s, parent, raw, tags)
+      after
+        hib ->
+          :erlang.garbage_collect()
+          :erlang.hibernate(__MODULE__, :h2_hibernated, [socket, s, parent, raw, tags])
+      end
+    else
+      receive do
+        msg ->
+          loop_message(msg, socket, s, parent, raw, tags)
+      end
+    end
+  end
+
+  @doc false
+  # Resumed by `:erlang.hibernate/3` with the message that woke the
+  # process still in the mailbox.
+  def h2_hibernated(socket, s, parent, raw, tags), do: loop(socket, s, parent, raw, tags)
+
+  defp loop_message(
+         msg,
+         socket,
+         %__MODULE__{} = s,
+         parent,
+         raw,
          {data_tag, closed_tag, error_tag, passive_tag} = tags
        ) do
-    receive do
+    case msg do
       {^data_tag, ^raw, data} ->
         case flush(socket, %{s | conn: Connection.input(s.conn, data), seen: now()}) do
           {:continue, s} -> loop(socket, s, parent, raw, tags)
@@ -228,7 +265,8 @@ defmodule MuroPlug.H2.Session do
       idle: cfg.idle,
       seen: now(),
       base_meta: base_meta,
-      compress: Map.get(opts, :compress)
+      compress: Map.get(opts, :compress),
+      hibernate_after: Map.get(opts, :hibernate_after, :infinity)
     }
 
     session = arm(session)

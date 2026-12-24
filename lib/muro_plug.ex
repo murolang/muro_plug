@@ -151,6 +151,14 @@ defmodule MuroPlug do
       sent GOAWAY and closed.
     * `:thousand_island_options` — passed to `ThousandIsland`. Its
       `:transport_options` go to the transport (`:gen_tcp` or `:ssl`).
+    * `:hibernate_after`: milliseconds a connection process may sit
+      idle before it hibernates, which garbage collects it and shrinks
+      its heap to a minimum. Defaults to `15_000`; `:infinity` disables
+      hibernation. It applies to idle WebSocket connections and to idle
+      HTTP/1.1 keep-alive and HTTP/2 connections, and never runs while a
+      connection is busy. A `hibernate_after` in
+      `thousand_island_options: [genserver_options: ...]` wins over this
+      option, and the other `:genserver_options` are kept.
     * `:id` — supervisor child id (`child_spec/1` only). Defaults to
       `MuroPlug`.
 
@@ -196,6 +204,7 @@ defmodule MuroPlug do
     :port,
     :ip,
     :idle_timeout,
+    :hibernate_after,
     :max_body,
     :header_limit,
     :body_limit,
@@ -315,6 +324,8 @@ defmodule MuroPlug do
             "MuroPlug: invalid :thousand_island_options #{inspect(ti)}, expected a keyword list"
     end
 
+    hibernate_after = hibernate_after!(opts, ti)
+
     transport =
       case Keyword.fetch(opts, :ip) do
         {:ok, ip} -> Keyword.put(Keyword.get(ti, :transport_options, []), :ip, ip)
@@ -331,6 +342,12 @@ defmodule MuroPlug do
       transport_module: module,
       transport_options: transport,
       handler_module: MuroPlug.Handler,
+      genserver_options:
+        Keyword.put_new(
+          Keyword.get(ti, :genserver_options, []),
+          :hibernate_after,
+          hibernate_after
+        ),
       handler_options: %{
         plug: plug,
         scheme: Atom.to_string(scheme),
@@ -339,9 +356,39 @@ defmodule MuroPlug do
         header_limit: header_limit,
         body_limit: body_limit,
         compress: compress,
-        http2: http2 && Map.put(http2, :max_body, max_body)
+        http2: http2 && Map.put(http2, :max_body, max_body),
+        hibernate_after: hibernate_after
       }
     )
+  end
+
+  # The connection processes' hibernation delay: `:hibernate_after`, or
+  # a `hibernate_after` inside `thousand_island_options`
+  # `:genserver_options`, which wins. The dedicated HTTP/1.1 and HTTP/2
+  # receive loops read it from `handler_options`; WebSocket connections
+  # (back in Thousand Island's `GenServer` loop) get it through
+  # `genserver_options`.
+  defp hibernate_after!(opts, ti) do
+    gs = Keyword.get(ti, :genserver_options, [])
+
+    unless Keyword.keyword?(gs) do
+      raise ArgumentError,
+            "MuroPlug: invalid :genserver_options #{inspect(gs)}, expected a keyword list"
+    end
+
+    value =
+      case Keyword.fetch(gs, :hibernate_after) do
+        {:ok, v} -> v
+        :error -> Keyword.get(opts, :hibernate_after, 15_000)
+      end
+
+    unless value == :infinity or (is_integer(value) and value >= 0) do
+      raise ArgumentError,
+            "MuroPlug: invalid :hibernate_after #{inspect(value)}, " <>
+              "expected a non-negative integer (milliseconds) or :infinity"
+    end
+
+    value
   end
 
   defp keyword_list!(opts) do
