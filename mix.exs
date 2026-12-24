@@ -4,7 +4,7 @@ defmodule MuroPlug.MixProject do
   def project do
     [
       app: :muro_plug,
-      version: "0.3.0",
+      version: "0.3.1",
       elixir: "~> 1.20",
       compilers: Mix.compilers() ++ [:muro_inline],
       start_permanent: Mix.env() == :prod,
@@ -38,7 +38,7 @@ defmodule MuroPlug.MixProject do
 
   defp deps do
     [
-      {:muro, "~> 0.28.9"},
+      {:muro, "~> 0.28.40"},
       {:muro_http, "~> 0.3.6", runtime: false},
       {:thousand_island, "~> 1.0"},
       {:plug, "~> 1.16"},

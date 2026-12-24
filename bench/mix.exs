@@ -21,7 +21,7 @@ defmodule BenchHello.MixProject do
   defp deps do
     [
       {:muro_plug, path: ".."},
-      {:bandit, "~> 1.15"},
+      {:bandit, "~> 1.16"},
       {:plug_cowboy, "~> 2.9"},
       {:phoenix, "~> 1.8"}
     ]

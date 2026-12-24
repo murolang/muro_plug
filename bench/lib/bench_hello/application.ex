@@ -46,10 +46,32 @@ defmodule BenchHello.Application do
         {Bandit, [plug: BenchHello.Plug, ip: ip, port: port] ++ scheme_opts}
 
       "cowboy" ->
-        {Plug.Cowboy, scheme: :http, plug: BenchHello.Plug, options: [ip: ip, port: port]}
+        cowboy_child(ip, port, scheme_opts)
 
       other ->
         raise "BENCH_SERVER must be muro, bandit, or cowboy, got #{other}"
     end
+  end
+
+  # Cowboy 2 serves HTTP/1.1 and HTTP/2 on one listener. Cleartext uses
+  # cowboy_http, which accepts h2c prior knowledge and HTTP/1.1. TLS uses
+  # cowboy_tls; Plug.Cowboy advertises ALPN "h2" and "http/1.1". Plug.SSL
+  # configures the certificate the same way MuroPlug does.
+  defp cowboy_child(ip, port, scheme_opts) do
+    scheme = Keyword.fetch!(scheme_opts, :scheme)
+
+    tls =
+      case scheme do
+        :http ->
+          []
+
+        :https ->
+          [
+            certfile: Keyword.fetch!(scheme_opts, :certfile),
+            keyfile: Keyword.fetch!(scheme_opts, :keyfile)
+          ]
+      end
+
+    {Plug.Cowboy, scheme: scheme, plug: BenchHello.Plug, options: [ip: ip, port: port] ++ tls}
   end
 end

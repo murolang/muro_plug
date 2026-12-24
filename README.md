@@ -9,7 +9,7 @@ protocol facts of a connection. Any Plug, or a
 
 ## Status
 
-Version 0.3.0: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
+Version 0.3.1: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
 on by default (ALPN `"h2"` over TLS and h2c with prior knowledge over TCP,
 next to HTTP/1.1 on the same port), and WebSockets (RFC 6455, through
 `WebSock`) over HTTP/1.1: `ws://` and `wss://`, including Phoenix channels
@@ -26,7 +26,7 @@ Add the [Hex](https://hex.pm/packages/muro_plug) dependency:
 ```elixir
 def deps do
   [
-    {:muro_plug, "~> 0.3.0"}
+    {:muro_plug, "~> 0.3.1"}
   ]
 end
 ```
@@ -456,14 +456,18 @@ upgrade_adapter(:websocket) ──▶ MuroPlug.Ws.Upgrade (ws/upgrade.muro)
   header block up to the configured limit. A `:body_limit` other
   than 16384 is still applied by the host around the emitted step,
   because `bodyLimit` stays a constant in the book.
-  Hex muro `0.28.9` is locked (`{:muro, "~> 0.28.9"}` in `mix.exs`,
-  `muro: "0.28.9"` in `muro.exs`, and `mix.lock` names that release).
+  Hex muro `0.28.40` is locked (`{:muro, "~> 0.28.40"}` in `mix.exs`,
+  `muro: "0.28.40"` in `muro.exs`, and `mix.lock` names that release).
   That compiler drops in-range U64 masks, lifts byte folds to private
   functions, writes `@compile {:inline, ...}` on the helpers, emits
   the header scans as `:binary.match` and a class scan as one search,
   and lowers `sliceUntil`, `sliceAfter`, `slice`, and `sliceGet` to
   inlined helpers that scan the first 16 octets by pattern matching
-  and slice with `binary_part/3`. It does not write a module-wide
+  and slice with `binary_part/3`. Since 0.28.27 the Elixir emitter
+  caches literal scan patterns in `:persistent_term`, walks short
+  character classes with sub-binary clauses, and passes multi-field
+  fold accumulators as separate arguments (the pure-BEAM FoldFast
+  speedups). It does not write a module-wide
   `:inline`, `inline_size`, `inline_effort`, or `inline_unroll`.
   `Mix.Tasks.Compile.MuroInline` adds those after `mix muro.gen` for
   every emitted book module (`MuroPlug.Step`, `MuroPlug.H2.*`, and
@@ -676,26 +680,36 @@ channel (join, reply, a 70 KB broadcast, heartbeat) over `ws://` and
 
 ## Performance
 
-`BENCH.md` records two 2026-11-30 oha sittings on this tree (Elixir
-1.20.4, OTP 29, oha 1.17.0, governor `powersave`). The same hello-world
-Plug runs on muro_plug, Bandit, and Cowboy.
+`BENCH.md` keeps the older oha sittings and the earlier h2load tables.
+The figures below are from one h2load sitting on 2026-12-24.
 
-The second sitting inlined the emitted word-sized predicates at compile
-time; in that sitting `lib/muro_plug/step.ex` was the `mix muro.gen`
-output (body sha256 `30fccbe9885cf662357fecda7a915474f2fd74e22eb4ef6e068fba3aba4cbc1d`).
-Phoenix keep-alive GET at 64 connections, load about 5–6 in both
-sittings: muro_plug 25,144 req/s (was 19,006), Bandit 39,099 (was
-37,892), Cowboy 30,820 (was 29,043). Bandit is 1.55×. Plug mode at 64
-connections in the second sitting: 24,413, 42,777, and 32,445 req/s.
-The first Plug sitting was a busier box; `BENCH.md` has both.
+The same hello-world Plug runs on muro_plug 0.3.1, Bandit 1.16.0, and
+Cowboy 2.23.0. `bench/h2load.sh` drives `h2load` (nghttp2 1.71.0) with
+`-c 64 -t 4 -D 10`, a discarded 3 s warmup, then the median of five
+runs. Each server is started fresh for every run. The server is pinned
+with `taskset` to CPUs 0-3 and h2load to CPUs 4-7. `MIX_ENV=prod`,
+Elixir 1.20.4, OTP 29.1. TLS is 1.3 with an ECDSA P-256 certificate
+(negotiated `TLS_AES_128_GCM_SHA256`, ALPN `h2` or `http/1.1`). The
+machine is an Intel Core i7-4870HQ @ 2.50 GHz, 4 cores / 8 threads,
+governor `schedutil`. Dependencies in that bench: muro 0.28.40,
+muro_http 0.3.6, Thousand Island 1.6.0, Plug 1.21.0, Cowboy through
+plug_cowboy 2.9.0 (cowlib 2.24.0, ranch 2.5.0). Every run had zero
+failed, errored, or timed-out requests.
 
-A dripped 6,692-byte header block costs muro_plug 199,595 reductions
-(was 402,862) against 18,429 for Bandit, the same number in both
-sittings. One GET inside the book fell from about 4,200 reductions to
-about 2,200. Bandit still decodes the request with
-`:erlang.decode_packet/3`, and a partial header is still a byte fold
-in the generated step. An earlier wrk figure (2026-11-28) was a
-different tool and is a different measurement.
+| protocol | muro_plug 0.3.1 | Bandit 1.16.0 | Cowboy 2.23.0 |
+| --- | ---: | ---: | ---: |
+| HTTP/1.1 | 59,284 | 54,338 | 35,187 |
+| TLS HTTP/1.1 | 39,222 | 33,097 | 25,186 |
+| TLS HTTP/2, 1 stream | 20,356 | 17,493 | 20,027 |
+| TLS HTTP/2, 100 streams | 51,257 | 18,251 | 21,771 |
+| h2c, 100 streams | 52,630 | 25,606 | 31,696 |
+
+Median requests/s. muro_plug is ahead of Bandit and Cowboy on every
+protocol in this sitting. The smallest lead is TLS HTTP/2 with one
+stream, where Cowboy's median is 20,027 against 20,356 (about 1.6%
+behind). That protocol also moved more between runs than the others.
+On HTTP/2 with 100 streams, muro_plug is 2.81x Bandit over TLS and
+2.06x Bandit on h2c. Per-run values are in `BENCH.md`.
 
 ## License
 

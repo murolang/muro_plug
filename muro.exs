@@ -19,7 +19,7 @@ muro_http =
 book = fn rel -> Path.join([muro_http, "priv/muro", rel]) end
 
 [
-  muro: "0.28.9",
+  muro: "0.28.40",
   fuel: 5_000_000,
   modules: [
     {book.("http/step.muro"), MuroPlug.Step, "lib/muro_plug/step.ex"},
