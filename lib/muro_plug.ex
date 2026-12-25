@@ -84,8 +84,10 @@ defmodule MuroPlug do
       emitted step, because `bodyLimit` is a constant in the book.
       The step would have to take `bodyLimit` as a runtime argument
       for every emit target to share that decision.
-    * `:idle_timeout` — the book's idle budget in milliseconds, and
+    * `:idle_timeout`: the book's idle budget in milliseconds, and
       the Thousand Island read timeout. Defaults to `60_000`.
+      `:infinity` never closes an idle connection. A negative
+      number, or any other value, raises `ArgumentError`.
     * `:compress`: HTTP response compression (`false` by default).
       `true` or a keyword list enables RFC 9110 `Content-Encoding`
       negotiation from the request's `accept-encoding` header(s) for
@@ -129,6 +131,17 @@ defmodule MuroPlug do
         `:rle`, `:fixed`), and `:window_bits` (`9..15`).
       * `:zstd_options`: `:zstd` keyword options: `:level` (`-7..22`,
         default `3`).
+    * `:http_1_options`: HTTP/1.1 connection options. The only key is
+      `:clear_process_dict` (default `true`). Every request on an
+      HTTP/1.1 keep-alive connection runs in that connection's
+      process. Before each request the process dictionary is restored
+      to the keys the connection had after it set itself up, plus
+      OTP's `$ancestors`, `$initial_call`, and `$process_label`.
+      Logger metadata, a Gettext locale, and anything else a request
+      stored are gone for the next request. `false` leaves the
+      dictionary alone. An unknown key, or a `:clear_process_dict`
+      that is not a boolean, raises `ArgumentError`. HTTP/2 is
+      unaffected: each stream has its own process.
     * `:http2` — serve HTTP/2. Defaults to `true`: over `:https` it is
       negotiated with ALPN `"h2"`, and over `:http` a connection that
       starts with the HTTP/2 preface is h2c with prior knowledge
@@ -144,11 +157,22 @@ defmodule MuroPlug do
       default 65_535 and cannot exceed `2^31-1`), `:max_frame_size`
       (`16_384`, `16_384..16_777_215`), `:header_table_size` (`4_096`,
       `0..2^32-1`), `:max_header_block` (`65_536`, octets of one header
-      block, `1..2^32-1`), and `:max_fields` (`128`, fields in one
-      header block, `1..2^32-1`). `:max_body` and `:idle_timeout` apply
+      block, `1..2^32-1`), `:max_fields` (`128`, fields in one
+      header block, `1..2^32-1`), and `:finish_on_rst` (`false`).
+      With `:finish_on_rst` left `false`, a client's `RST_STREAM`
+      stops that stream's Plug where it is (and the processes linked
+      to it). `true` lets the Plug run to completion and discards
+      what it writes after the reset, including a request body read,
+      which returns `{:error, :closed}`. The default stops the Plug
+      so a client cannot keep server work alive by opening streams
+      and resetting them. A Plug can also finish under the default by
+      calling `Process.flag(:trap_exit, true)`: the reset arrives as
+      an exit message (`{:shutdown, :stream_reset}`) and writes after
+      it are still discarded. `:max_body` and `:idle_timeout` apply
       to HTTP/2 too: a request body past `:max_body` gets 413, and a
       connection with no stream and no traffic for `:idle_timeout` is
-      sent GOAWAY and closed.
+      sent GOAWAY and closed. `:finish_on_rst` must be a boolean.
+      Any other value raises `ArgumentError`.
     * `:thousand_island_options` — passed to `ThousandIsland`. Its
       `:transport_options` go to the transport (`:gen_tcp` or `:ssl`).
     * `:hibernate_after`: milliseconds a connection process may sit
@@ -196,10 +220,14 @@ defmodule MuroPlug do
   an HTTP/2 stream is refused.
 
   Differences between the two protocols' handling of a Plug that
-  raises: HTTP/1.1 answers 500 and HTTP/2 answers
-  `Plug.Exception.status/1` of the exception (so a `Plug.Parsers`
-  error is its 4xx). A Plug that raises after
-  its response began resets the HTTP/2 stream with `INTERNAL_ERROR`.
+  raises: both answer `Plug.Exception.status/1` of the exception
+  (so a `Plug.Parsers` error is its 4xx, and a plain raise is 500)
+  with an empty body. HTTP/1.1 then closes the connection, because
+  the request body may be unconsumed. A Plug that raises after
+  its response began does not get a second status line. On HTTP/2
+  that stream is reset with `INTERNAL_ERROR`. An exception whose
+  status is 500 or more is logged at `:error` on both protocols,
+  whether or not the response had already begun.
 
   For Phoenix, see `MuroPlug.PhoenixAdapter`.
   """
@@ -217,6 +245,7 @@ defmodule MuroPlug do
     :compress,
     :http2,
     :http2_options,
+    :http_1_options,
     :thousand_island_options
   ]
 
@@ -261,7 +290,8 @@ defmodule MuroPlug do
     :max_frame_size,
     :header_table_size,
     :max_header_block,
-    :max_fields
+    :max_fields,
+    :finish_on_rst
   ]
 
   # SETTINGS identifiers are 32-bit (RFC 9113 6.5.1); flow-control
@@ -306,7 +336,7 @@ defmodule MuroPlug do
         mod when is_atom(mod) -> {mod, mod.init([])}
       end
 
-    idle = Keyword.get(opts, :idle_timeout, 60_000)
+    idle = idle_timeout!(opts)
     max_body = Keyword.get(opts, :max_body, 8_000_000)
 
     header_limit =
@@ -340,6 +370,7 @@ defmodule MuroPlug do
 
     compress = MuroPlug.Compress.validate!(Keyword.get(opts, :compress, false))
     http2 = http2!(opts)
+    clear_process_dict = http1!(opts)
     {module, transport, port} = transport(scheme, opts, transport, http2 != nil)
 
     Keyword.merge(ti,
@@ -363,9 +394,27 @@ defmodule MuroPlug do
         body_limit: body_limit,
         compress: compress,
         http2: http2 && Map.put(http2, :max_body, max_body),
-        hibernate_after: hibernate_after
+        hibernate_after: hibernate_after,
+        clear_process_dict: clear_process_dict
       }
     )
+  end
+
+  # `:infinity` is a legal Thousand Island read timeout and a legal
+  # receive timeout. The emitted step only ever adds this value to a
+  # clock, so the handler passes `0` in its place (the book's `wake`
+  # is not read). The dedicated HTTP/1.1 and HTTP/2 loops keep
+  # `:infinity` and do not arm an idle timer.
+  defp idle_timeout!(opts) do
+    value = Keyword.get(opts, :idle_timeout, 60_000)
+
+    unless value == :infinity or (is_integer(value) and value >= 0) do
+      raise ArgumentError,
+            "MuroPlug: invalid :idle_timeout #{inspect(value)}, " <>
+              "expected a non-negative integer (milliseconds) or :infinity"
+    end
+
+    value
   end
 
   # The connection processes' hibernation delay: `:hibernate_after`, or
@@ -425,6 +474,39 @@ defmodule MuroPlug do
     end
   end
 
+  @http1_options [:clear_process_dict]
+
+  # `true` when the HTTP/1.1 keep-alive loop should restore the process
+  # dictionary before each request.
+  defp http1!(opts) do
+    h1 = Keyword.get(opts, :http_1_options, [])
+
+    unless Keyword.keyword?(h1) do
+      raise ArgumentError,
+            "MuroPlug: invalid :http_1_options #{inspect(h1)}, expected a keyword list"
+    end
+
+    case Enum.uniq(Keyword.keys(h1)) -- @http1_options do
+      [] ->
+        :ok
+
+      bad ->
+        raise ArgumentError,
+              "MuroPlug: unknown :http_1_options #{inspect(bad)}, " <>
+                "expected #{inspect(@http1_options)}"
+    end
+
+    clear = Keyword.get(h1, :clear_process_dict, true)
+
+    unless is_boolean(clear) do
+      raise ArgumentError,
+            "MuroPlug: :http_1_options :clear_process_dict must be a boolean, " <>
+              "got #{inspect(clear)}"
+    end
+
+    clear
+  end
+
   # nil when HTTP/2 is off, else the settings as a map.
   defp http2!(opts) do
     case Keyword.get(opts, :http2, true) do
@@ -473,6 +555,13 @@ defmodule MuroPlug do
 
   defp limit_message(name, value, range) do
     "MuroPlug: #{inspect(name)} must be in #{inspect(range)}, got #{inspect(value)}"
+  end
+
+  defp http2_option!(:finish_on_rst, v) when is_boolean(v), do: :ok
+
+  defp http2_option!(:finish_on_rst, v) do
+    raise ArgumentError,
+          "MuroPlug: :http2_options :finish_on_rst must be a boolean, got #{inspect(v)}"
   end
 
   defp http2_option!(k, v) do

@@ -73,11 +73,17 @@ defmodule MuroPlug.Book do
       owed,
       now(),
       0,
-      cfg.idle,
+      step_idle(cfg.idle),
       cfg.header_limit
     )
     |> out()
   end
+
+  # Same translation as `MuroPlug.Handler`: the step adds this to its
+  # clock, and `:infinity` is not a number. `0` arms no deadline. The
+  # host does not read `wake`.
+  defp step_idle(:infinity), do: 0
+  defp step_idle(idle), do: idle
 
   @doc """
   Feed the handler's result to the book (`hand` in step.muro).

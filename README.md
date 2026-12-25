@@ -76,10 +76,11 @@ Options (`MuroPlug.child_spec/1`, and the endpoint's `:http` and
 `:port` (default 4000 for `:http`, 4040 for `:https`), `:ip`,
 `:max_body` (the book's `max`, default 8_000_000), `:header_limit`
 (HTTP/1.1 header block, default 16_384, range `1..2^64-1`), `:body_limit` (HTTP/1.1
-buffered body, default 16_384), `:idle_timeout` (default 60_000 ms),
+buffered body, default 16_384), `:idle_timeout` (default 60_000 ms, or
+`:infinity` to leave an idle connection open),
 `:compress` (default `false`; `true` or keyword list for HTTP/1.1 and
 HTTP/2 response compression), `:http2` (default `true`),
-`:http2_options`, and `:thousand_island_options`.
+`:http2_options`, `:http_1_options`, and `:thousand_island_options`.
 
 With `scheme: :https` the server runs on
 `ThousandIsland.Transports.SSL`, and these TLS options go through
@@ -96,10 +97,21 @@ Phoenix endpoint passes its own), `:cipher_suite` (`:strong` or
 top-level ones override them. `:ssl` is started before the listener.
 Unknown top-level options, a bad `:scheme`, a missing key or
 certificate, a missing file, other ALPN protocol lists, an invalid
-`:compress`, `:http2`, or `:http2_options`, a `:header_limit` outside
-`1..2^64-1`, a `:body_limit` outside `0..2^32-1`, or TLS options with
+`:compress`, `:http2`, `:http2_options`, or `:http_1_options`, a
+`:header_limit` outside
+`1..2^64-1`, a `:body_limit` outside `0..2^32-1`, an `:idle_timeout`
+that is not a non-negative integer or `:infinity`, or TLS options with
 `scheme: :http` (top-level or in `:transport_options`) raise
 `ArgumentError`.
+
+`:http_1_options` takes `:clear_process_dict` (default `true`).
+HTTP/1.1 keep-alive requests share the connection process. Before
+each request the connection restores the process dictionary to the
+keys it had once the connection was set up, and it always keeps
+OTP's `$ancestors`, `$initial_call`, and `$process_label`. Logger
+metadata, a Gettext locale, and anything else a request stored are
+gone for the next request. `false` leaves the dictionary alone.
+HTTP/2 is unaffected, because each stream has its own process.
 
 The handler and adapter are the same on both transports: Thousand
 Island finishes the handshake, and every read and write is
@@ -279,6 +291,17 @@ Thousand Island connection span, when the socket has one), `:conn`
 (absent when the request was rejected before a conn could be built),
 `:plug` (`{module, opts}`), `:http_version` (`:"HTTP/1.0"`,
 `:"HTTP/1.1"`, or `:"HTTP/2"`).
+
+On HTTP/1.1 the connection process is the Plug's process, and it emits
+`:start` and the ending. On HTTP/2 the stream worker emits `:start`
+before it calls the Plug, and emits `:stop` or `:exception` after the
+Plug returns, so a handler can store a value in the process on
+`:start` and the Plug will see it. The connection emits the ending
+only when the worker does not: the worker was stopped halfway, or an
+async write outlived the worker so the byte count could include the
+octets actually written. If the worker never ran, the connection emits
+`:start` and then the ending. A request the connection rejects itself
+has no worker, and both events run in the connection process.
 
 `:stop` measurements add `:duration` (native time since `:start`'s
 `:monotonic_time`), `:req_body_bytes`, and `:resp_body_bytes`. Request
@@ -524,11 +547,13 @@ HTTP/2 is on unless `http2: false`:
   `:initial_window_size` (65_535, per stream, `0..2^31-1`),
   `:connection_window` (1_048_576, `65_535..2^31-1`), `:max_frame_size`
   (16_384, `16_384..16_777_215`), `:header_table_size` (4_096,
-  `0..2^32-1`), `:max_header_block` (65_536 octets, `1..2^32-1`) and
-  `:max_fields` (128, `1..2^32-1`). Values outside those ranges raise
-  `ArgumentError` at startup.
+  `0..2^32-1`), `:max_header_block` (65_536 octets, `1..2^32-1`),
+  `:max_fields` (128, `1..2^32-1`), and `:finish_on_rst` (`false`).
+  Integer values outside those ranges, or a `:finish_on_rst` that is
+  not a boolean, raise `ArgumentError` at startup.
   `:max_body` (413) and `:idle_timeout` (GOAWAY NO_ERROR when no stream
-  is open and nothing was sent or received) apply as in HTTP/1.1.
+  is open and nothing was sent or received; `:infinity` does not) apply
+  as in HTTP/1.1.
 
 Each stream's Plug call runs in its own process, so streams are
 concurrent and a slow one does not hold up another. A request body is
@@ -540,7 +565,15 @@ body waits for a slow peer. `get_http_protocol/1` is `:"HTTP/2"`.
 `send_file/3` is read and written in 64 KiB slices (there is no
 `sendfile` under HTTP/2 framing). Informational (1xx) responses through
 `inform/3` are sent as HEADERS. A client's RST_STREAM stops that stream's
-Plug; closing the connection stops every Plug of it.
+Plug by default (`http2_options: [finish_on_rst: false]`), which limits
+what a client can cost by opening streams and resetting them. Set
+`:finish_on_rst` to `true` and the Plug runs to completion; what it
+writes after the reset is discarded, and a body read returns
+`{:error, :closed}`. A Plug can also finish under the default, without
+that option, by calling `Process.flag(:trap_exit, true)`: the reset is
+delivered as `{:EXIT, _session, {:shutdown, :stream_reset}}` and writes
+after it are still discarded. Closing the connection stops every Plug
+of it.
 
 Differences from HTTP/1.1 that follow from the protocol:
 
@@ -549,9 +582,12 @@ Differences from HTTP/1.1 that follow from the protocol:
   (RFC 9113 8.2.2). `content-length` is the length of the body that is
   written. A header the h2sem book refuses (a name that is not a lowercase
   token, a value with NUL, CR or LF) answers 500 with no body.
-* A Plug that raises answers `Plug.Exception.status/1` of the exception,
-  where HTTP/1.1 answers 500; a raise after the response began resets
-  the stream with `INTERNAL_ERROR`.
+* A Plug that raises answers `Plug.Exception.status/1` of the exception
+  on both protocols (an empty body; HTTP/1.1 then closes). A raise
+  after the response began does not write a second status line, and on
+  HTTP/2 resets the stream with `INTERNAL_ERROR`. An exception whose
+  status is 500 or more is logged at `:error` on both, including when
+  the error page was already sent.
 * A request's `cookie` fields are joined with `"; "` (RFC 9113 8.2.3),
   and `:authority` is the `host` header when the request has none.
 * WebSockets stay on HTTP/1.1: `upgrade/3` is `{:error, :not_supported}`

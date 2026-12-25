@@ -541,6 +541,13 @@ defmodule MuroPlug.H2.Adapter do
       {:muro_h2_body, ^sid, {:error, :too_large}} ->
         Process.put(@body_error_key, {:status, 413})
         {:error, :too_large}
+
+      # The peer reset the stream and `:finish_on_rst` left this Plug
+      # running. Same result as a client disconnect: the read fails and
+      # nothing is written for it. Do not set `body_error`, or `failed/4`
+      # would answer a status on a stream the peer already reset.
+      {:muro_h2_body, ^sid, {:error, :reset}} ->
+        {:error, :closed}
     after
       timeout ->
         Process.put(@body_error_key, {:abort, :timeout})

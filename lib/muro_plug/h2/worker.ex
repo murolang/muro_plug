@@ -73,62 +73,97 @@ defmodule MuroPlug.H2.Worker do
     }
   end
 
-  @doc "Run the Plug for a conn the session already built. Reports the span back."
-  @spec run(Plug.Conn.t(), module(), term(), pid(), pos_integer()) :: :ok
-  def run(conn0, mod, opts, session, sid) do
+  @doc "Run the Plug for a conn the session already built. Emits the span here."
+  @spec run(Plug.Conn.t(), module(), term(), pid(), pos_integer(), Telemetry.t()) :: :ok
+  def run(conn0, mod, opts, session, sid, span) do
     conn = %{conn0 | owner: self()}
+    # `:start` runs in this process, before the Plug, so a handler can
+    # leave a value here for the Plug to find.
+    span = Telemetry.put_conn_owner(span, self())
+    Telemetry.claim_start(span)
 
     try do
       case call(conn, mod, opts) do
         {:ok, %Plug.Conn{state: :sent} = resp_conn} ->
-          send(
-            session,
-            {:muro_h2, :span_stop, self(), sid, resp_conn, Telemetry.resp_bytes(), nil}
-          )
-
-          Process.unlink(session)
+          report_stop(session, sid, span, resp_conn, nil)
 
         {:ok, resp_conn} ->
           unsent = is_struct(resp_conn, Plug.Conn) and resp_conn.state in [:unset, :upgraded]
           resp_conn = finish(resp_conn, payload(conn))
           err = if unsent, do: :unsent, else: nil
-
-          send(
-            session,
-            {:muro_h2, :span_stop, self(), sid, resp_conn, Telemetry.resp_bytes(), err}
-          )
-
-          Process.unlink(session)
+          report_stop(session, sid, span, resp_conn, err)
 
         {:raised, kind, reason, stack} ->
           Adapter.close_compressor()
           {kind, reason, stack} = unwrap(kind, reason, stack)
-
-          # Report before `failed/4`. A response that has already started
-          # resets the stream, and the session then exits this process.
-          # The exception has to be in the session's mailbox first, or
-          # that exit ends the span as `:stop` with `error: :closed`.
-          send(
-            session,
-            {:muro_h2, :span_exception, self(), sid, kind, reason, stack, conn}
-          )
-
+          # Emit before `failed/4`. A response that has already started
+          # resets the stream, and the session may then exit this process.
+          report_exception(session, sid, span, kind, reason, stack, conn)
           failed(payload(conn), kind, reason, stack)
       end
     catch
       kind, reason ->
         Adapter.close_compressor()
         {kind, reason, stack} = unwrap(kind, reason, __STACKTRACE__)
-
-        send(
-          session,
-          {:muro_h2, :span_exception, self(), sid, kind, reason, stack, conn}
-        )
-
+        report_exception(session, sid, span, kind, reason, stack, conn)
         :erlang.raise(kind, reason, stack)
     end
 
     :ok
+  end
+
+  # The session replies with the authoritative byte counts. `:emit`
+  # means this process ends the span. `:defer` means an async write is
+  # still parked, so this process exits and the session ends the span
+  # once the write finishes (the worker is already gone by then).
+  defp report_stop(session, sid, span, resp_conn, err) do
+    ref = make_ref()
+
+    send(
+      session,
+      {:muro_h2, :span_stop, self(), sid, resp_conn, Telemetry.resp_bytes(), err, ref}
+    )
+
+    case await_span(session, ref) do
+      {:emit, measurements, metadata} ->
+        Telemetry.claim_end(span, :stop, measurements, metadata)
+        send(session, {:muro_h2, :span_emitted, self(), sid})
+
+      :defer ->
+        :ok
+    end
+
+    Process.unlink(session)
+  end
+
+  defp report_exception(session, sid, span, kind, reason, stack, conn) do
+    ref = make_ref()
+
+    send(
+      session,
+      {:muro_h2, :span_exception, self(), sid, kind, reason, stack, conn, ref}
+    )
+
+    case await_span(session, ref) do
+      {:emit, measurements, metadata} ->
+        Telemetry.claim_end(span, :exception, measurements, metadata)
+        send(session, {:muro_h2, :span_emitted, self(), sid})
+
+      :defer ->
+        :ok
+    end
+  end
+
+  defp await_span(session, ref) do
+    receive do
+      {:muro_h2_span, ^ref, reply} -> reply
+    after
+      60_000 ->
+        # The session is gone or stuck. Do not emit: it may already
+        # have ended the span while stopping the connection.
+        _ = session
+        :defer
+    end
   end
 
   defp payload(%Plug.Conn{adapter: {Adapter, payload}}), do: payload
@@ -180,17 +215,12 @@ defmodule MuroPlug.H2.Worker do
 
     began = Process.get(Adapter.sent_key())
 
-    cond do
-      error != nil or status < 500 ->
-        :ok
-
-      # The response had begun, so the stream is reset. That is the
-      # expected outcome, not a server error worth an [error] line.
-      began ->
-        Logger.debug(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
-
-      true ->
-        Logger.error(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
+    # An exception whose status is 500 or more is a server error even
+    # when the Plug (Phoenix, Plug.ErrorHandler) already sent the error
+    # page and raised again so the server would log it. A 4xx and a
+    # body error stay quiet. HTTP/1.1 logs on the same rule.
+    if error == nil and status >= 500 do
+      Logger.error(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
     end
 
     cond do

@@ -1383,13 +1383,20 @@ defmodule MuroPlug.CompressTest do
             cfg
           )
 
+        span =
+          MuroPlug.Telemetry.prepare_request_span(%{
+            plug: {H2ChunkErrorPlug, []},
+            http_version: :"HTTP/2"
+          })
+
         {worker, mon} =
           spawn_monitor(MuroPlug.H2.Worker, :run, [
             conn0,
             H2ChunkErrorPlug,
             [test: self()],
             self(),
-            1
+            1,
+            span
           ])
 
         # 1. send_chunked headers succeed
@@ -1416,9 +1423,14 @@ defmodule MuroPlug.CompressTest do
         assert_receive {:muro_h2, :send, {^worker, ref4}, 1, nil, {<<>>, true}}, 2_000
         send(worker, {ref4, {:error, :closed}})
 
-        # 6. Worker reports clean :span_stop (no :span_exception) and exits :normal
-        assert_receive {:muro_h2, :span_stop, ^worker, 1, %Plug.Conn{status: 200}, _, nil}, 2_000
-        refute_receive {:muro_h2, :span_exception, _, _, _, _, _, _}, 50
+        # 6. Worker reports clean :span_stop (no :span_exception). The
+        # session (this test) tells it the span was deferred, and it exits.
+        assert_receive {:muro_h2, :span_stop, ^worker, 1, %Plug.Conn{status: 200}, _bytes, nil,
+                        ref},
+                       2_000
+
+        send(worker, {:muro_h2_span, ref, :defer})
+        refute_receive {:muro_h2, :span_exception, _, _, _, _, _, _, _}, 50
         assert_receive {:DOWN, ^mon, :process, ^worker, :normal}, 2_000
       end
     end
