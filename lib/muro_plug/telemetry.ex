@@ -11,8 +11,24 @@ defmodule MuroPlug.Telemetry do
   formatted in order to emit.
 
   A span that has emitted `:start` ends with exactly one of `:stop` or
-  `:exception`. A second end for the same span context in the same
-  process is ignored.
+  `:exception`. A second end is ignored. On HTTP/1 and on a WebSocket
+  that guard is the process that opened the span. On HTTP/2 the worker
+  and the connection share one claim, so exactly one of them emits
+  the ending.
+
+  Over HTTP/1.1, `:start` and the ending run in the connection
+  process, which is also the Plug's process. Over HTTP/2, the stream's
+  worker emits `:start` before it calls the Plug, and emits `:stop` or
+  `:exception` after the Plug returns, in that same process. A handler
+  can store a value in the process on `:start` and the Plug will see
+  it. The connection emits the ending only when the worker does not:
+  the worker was stopped halfway (a client `RST_STREAM`, a connection
+  close, or a timeout), or an async response write outlived the worker
+  (the `:stop` waits for the bytes actually written). If the worker
+  never ran, the connection emits `:start` and then the ending, so the
+  span stays paired. A request the connection rejects itself (for
+  example `CONNECT`) is started and ended in the connection process,
+  because there is no worker.
 
   ## `[:muro_plug, :request, *]`
 
@@ -170,13 +186,15 @@ defmodule MuroPlug.Telemetry do
     `:exception`, and `:stacktrace`.
   """
 
-  defstruct [:name, :context, :start_time, :metadata]
+  defstruct [:name, :context, :start_time, :metadata, claim: nil, start_claim: nil]
 
   @type t :: %__MODULE__{
           name: :request | :websocket,
           context: reference(),
           start_time: integer(),
-          metadata: :telemetry.event_metadata()
+          metadata: :telemetry.event_metadata(),
+          claim: reference() | nil,
+          start_claim: reference() | nil
         }
 
   @doc false
@@ -197,9 +215,9 @@ defmodule MuroPlug.Telemetry do
 
     # Open only until emit_end. Recording ended spans would leave one
     # entry per request in a keep-alive connection or an HTTP/2 session.
-    # start_span and emit_end run in the same process at every call site:
-    # the HTTP/1.1 handler, the HTTP/2 session (the worker only reports
-    # the ending), and the WebSocket connection after the upgrade.
+    # This path emits `:start` in the calling process. HTTP/1.1 and
+    # WebSocket end the span here too. An HTTP/2 request uses
+    # `prepare_request_span/1` instead, so the worker can emit `:start`.
     :erlang.put({__MODULE__, :open, context}, true)
     :telemetry.execute([:muro_plug, name, :start], measurements, metadata)
 
@@ -209,6 +227,86 @@ defmodule MuroPlug.Telemetry do
       start_time: start_time,
       metadata: metadata
     }
+  end
+
+  @doc false
+  # An HTTP/2 request span that has not emitted `:start`. The worker
+  # claims the start before it calls the Plug. The connection claims
+  # the ending if the worker does not. `start_time` is this moment:
+  # HEADERS are complete and the Plug is about to run.
+  @spec prepare_request_span(:telemetry.event_metadata()) :: t()
+  def prepare_request_span(metadata) when is_map(metadata) do
+    start_time = :erlang.monotonic_time()
+    context = make_ref()
+
+    %__MODULE__{
+      name: :request,
+      context: context,
+      start_time: start_time,
+      metadata: Map.put(metadata, :telemetry_span_context, context),
+      claim: :atomics.new(1, []),
+      start_claim: :atomics.new(1, [])
+    }
+  end
+
+  @doc false
+  # Point the span's conn at the worker. The session and the worker
+  # each hold a copy of the span, so both set this before anyone emits.
+  @spec put_conn_owner(t(), pid()) :: t()
+  def put_conn_owner(%__MODULE__{metadata: %{conn: %Plug.Conn{} = conn} = meta} = span, pid)
+      when is_pid(pid) do
+    %{span | metadata: %{meta | conn: %{conn | owner: pid}}}
+  end
+
+  def put_conn_owner(%__MODULE__{} = span, _pid), do: span
+
+  @doc false
+  # Emit `:start` if no one else has. `:ok` either way.
+  @spec claim_start(t()) :: :ok
+  def claim_start(%__MODULE__{start_claim: ref} = span) when is_reference(ref) do
+    if :atomics.compare_exchange(ref, 1, 0, 1) == :ok do
+      :erlang.put({__MODULE__, :open, span.context}, true)
+
+      :telemetry.execute(
+        [:muro_plug, span.name, :start],
+        %{monotonic_time: span.start_time},
+        span.metadata
+      )
+    end
+
+    :ok
+  end
+
+  def claim_start(%__MODULE__{}), do: :ok
+
+  @doc false
+  # Emit `:stop` or `:exception` if no one else has. Measurements gain
+  # `:monotonic_time` and `:duration` here, at the moment of the emit.
+  # `metadata` is already the full event metadata.
+  @spec claim_end(t(), :stop | :exception, map(), map()) :: :ok
+  def claim_end(%__MODULE__{} = span, event, measurements, metadata)
+      when event in [:stop, :exception] do
+    if claim_end?(span) do
+      now = :erlang.monotonic_time()
+      :erlang.erase({__MODULE__, :open, span.context})
+
+      measurements =
+        measurements
+        |> Map.put(:monotonic_time, now)
+        |> Map.put(:duration, now - span.start_time)
+
+      :telemetry.execute([:muro_plug, span.name, event], measurements, metadata)
+    end
+
+    :ok
+  end
+
+  defp claim_end?(%__MODULE__{claim: ref}) when is_reference(ref) do
+    :atomics.compare_exchange(ref, 1, 0, 1) == :ok
+  end
+
+  defp claim_end?(%__MODULE__{context: context}) do
+    :erlang.erase({__MODULE__, :open, context}) != :undefined
   end
 
   @doc false

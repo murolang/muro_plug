@@ -172,7 +172,11 @@ defmodule MuroPlug.Handler do
         base_meta_11: base_meta_11,
         base_meta_10: base_meta_10,
         tags: nil,
-        hibernate_after: Map.get(opts, :hibernate_after, :infinity)
+        hibernate_after: Map.get(opts, :hibernate_after, :infinity),
+        # Taken once `serve_h1/3` has set the socket up. Nil until
+        # then, and nil when clearing is off.
+        clear_process_dict: Map.get(opts, :clear_process_dict, true),
+        dict_keys: nil
       }
 
       state = %{
@@ -254,7 +258,7 @@ defmodule MuroPlug.Handler do
 
         parent = parent_pid()
         raw = socket.socket
-        ctx = %{state.ctx | tags: tags}
+        ctx = %{state.ctx | tags: tags, dict_keys: dict_snapshot(state.ctx)}
         hib = ctx.hibernate_after
         idle = ctx.cfg.idle
         timer = arm_idle_timer(idle)
@@ -296,6 +300,34 @@ defmodule MuroPlug.Handler do
 
   defp arm_idle_timer(:infinity), do: nil
   defp arm_idle_timer(idle), do: Process.send_after(self(), :muro_h1_idle, idle)
+
+  # OTP's own keys, kept even when they appear after the snapshot.
+  @otp_dict_keys [:"$ancestors", :"$initial_call", :"$process_label"]
+
+  # Keys present once the connection process has set up its socket.
+  # Thousand Island's connection span and `$process_label` are already
+  # in the dictionary. A request's keys are whatever appears later.
+  defp dict_snapshot(%{clear_process_dict: true}) do
+    Enum.reduce(:erlang.get(), MapSet.new(@otp_dict_keys), fn {key, _}, acc ->
+      MapSet.put(acc, key)
+    end)
+  end
+
+  defp dict_snapshot(_ctx), do: nil
+
+  # Drop every key a previous request left behind. Connection keys and
+  # OTP keys stay. The date cache is not a connection key; `HTTP.date/0`
+  # fills it again. Runs at the start of `serve_now/3`, after
+  # `Shutdown.pending?/0` has had a chance to see a test pin.
+  defp restore_dict(%{clear_process_dict: true, dict_keys: keys}) when keys != nil do
+    Enum.each(:erlang.get(), fn {key, _} ->
+      unless MapSet.member?(keys, key), do: :erlang.erase(key)
+    end)
+
+    :ok
+  end
+
+  defp restore_dict(_ctx), do: :ok
 
   defp cancel_idle_timer(nil), do: :ok
 
@@ -412,10 +444,14 @@ defmodule MuroPlug.Handler do
             :millisecond
           )
 
-        if elapsed >= idle do
+        if is_integer(idle) and elapsed >= idle do
           {:error, :timeout, state}
         else
-          new_timer = Process.send_after(self(), :muro_h1_idle, max(idle - elapsed, 1))
+          new_timer =
+            if is_integer(idle),
+              do: Process.send_after(self(), :muro_h1_idle, max(idle - elapsed, 1)),
+              else: nil
+
           h1_loop(socket, state, parent, raw, tags, idle, new_timer, hib)
         end
 
@@ -596,6 +632,8 @@ defmodule MuroPlug.Handler do
     end
   end
 
+  def handle_timeout(_socket, state) when not is_map_key(state, :span), do: :ok
+
   def handle_timeout(socket, state) do
     # NOW while reading or idle closes in the book. Thousand Island
     # closes the socket after this callback. An idle connection has no
@@ -632,6 +670,8 @@ defmodule MuroPlug.Handler do
     end
   end
 
+  def handle_close(_socket, state) when not is_map_key(state, :span), do: :ok
+
   def handle_close(socket, state), do: _ = finish_request(state, socket, %{error: :closed})
 
   @impl ThousandIsland.Handler
@@ -649,6 +689,8 @@ defmodule MuroPlug.Handler do
 
     :ok
   end
+
+  def handle_shutdown(_socket, state) when not is_map_key(state, :span), do: :ok
 
   def handle_shutdown(socket, state) do
     # Last chance to write. A Plug still on the stack cannot be here:
@@ -676,6 +718,8 @@ defmodule MuroPlug.Handler do
         :ok
     end
   end
+
+  def handle_error(_reason, _socket, state) when not is_map_key(state, :span), do: :ok
 
   def handle_error(_reason, socket, state),
     do: _ = finish_request(state, socket, %{error: :closed})
@@ -709,9 +753,26 @@ defmodule MuroPlug.Handler do
   # book already chose to stream, or serves where the book is still
   # waiting. The header cap, above or below 16384, is the book's.
 
+  # The book's `wake` is not read. `:infinity` cannot be added to the
+  # step's clock, so the step sees `0` and the receive loop keeps
+  # `:infinity` (no idle timer). A finite idle is unchanged.
   defp book_step(st, fact, buf, cfg, n \\ 0, owed \\ 0) do
-    Step.stepFactHl(st, fact, buf, cfg.max_body, n, owed, 0, 0, cfg.idle, cfg.header_limit)
+    Step.stepFactHl(
+      st,
+      fact,
+      buf,
+      cfg.max_body,
+      n,
+      owed,
+      0,
+      0,
+      step_idle(cfg.idle),
+      cfg.header_limit
+    )
   end
+
+  defp step_idle(:infinity), do: 0
+  defp step_idle(idle), do: idle
 
   defp act(out, socket, %{ctx: %{default_limits?: true}} = state, check_shutdown?),
     do: act_book(out, socket, state, check_shutdown?)
@@ -920,6 +981,7 @@ defmodule MuroPlug.Handler do
   end
 
   defp serve_now(req, socket, state) do
+    restore_dict(state.ctx)
     buf = state.buf
     size = byte_size(buf)
     ctx = state.ctx
@@ -1155,13 +1217,21 @@ defmodule MuroPlug.Handler do
     state = %{state | span: span}
     error = :erlang.erase(Adapter.body_error_key())
     error = if error == :undefined, do: nil, else: error
+    # `Plug.Router` wraps a route exception in `Plug.Conn.WrapperError`,
+    # whose own status is 500. HTTP/2 unwraps before `status_of/2`.
+    # Do the same here so a 400 or 413 raised from a route is that status.
+    {kind, reason, stack} = unwrap_raise(kind, reason, stack)
+    status = status_of(kind, reason)
 
-    if error == nil and not upgrade_error?(reason) and status_of(kind, reason) >= 500,
+    # Log the exception whose status is actually sent (or would be, when
+    # the response had already begun and no second status line is
+    # written). A 4xx such as Plug.Parsers' 400 or 413 stays quiet.
+    # HTTP/2 logs on the same rule, with the same unwrapped stack.
+    if error == nil and not upgrade_error?(reason) and status >= 500,
       do: Logger.error(Exception.format(kind, reason, stack), crash_reason: {reason, stack})
 
     cond do
       :erlang.get(Adapter.sent_key()) == true ->
-        {kind, reason, stack} = unwrap_raise(kind, reason, stack)
         {:close, exception_request(state, kind, reason, stack)}
 
       error != nil ->
@@ -1171,9 +1241,13 @@ defmodule MuroPlug.Handler do
         upgrade_refused(reason, resolve_req_bytes(req_bytes), socket, state)
 
       true ->
-        {kind, reason, stack} = unwrap_raise(kind, reason, stack)
         state = exception_request(state, kind, reason, stack)
-        refuse(req, socket, state)
+        # Empty body, content-length 0, date, and close. The body may
+        # be unconsumed, so the connection does not stay open. HTTP/2
+        # answers the same status with an empty body and keeps the
+        # connection.
+        _ = Socket.send(socket, HTTP.status_close(status))
+        {:close, state}
     end
   end
 
@@ -1624,6 +1698,11 @@ defmodule MuroPlug.Handler do
 
   # End the open request span, or open-and-end one when the request
   # never reached the Plug. Nothing is emitted for an idle connection.
+  # A connection that died inside `handle_connection`, before this
+  # state existed, has no `:span` key. `terminate/2` must not raise
+  # over the original error.
+  defp finish_request(state, _socket, _extra) when not is_map_key(state, :span), do: state
+
   defp finish_request(%{span: nil, req_at: nil} = state, _socket, _extra), do: state
 
   defp finish_request(state, socket, extra) do
