@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 - 2026-12-25
 
 * `idle_timeout: :infinity` keeps an idle HTTP/1.1 or HTTP/2 connection
   open. The value is a legal Thousand Island read timeout, and the
@@ -59,6 +59,13 @@
   `hibernate_after` in
   `thousand_island_options: [genserver_options: ...]` wins over this
   option, and the other `:genserver_options` are kept.
+
+* Decode each HPACK Huffman string once, four bits at a time. Before,
+  each string was decoded twice, one bit at a time, so one request with
+  a 64 KB Huffman-coded header block took about 90 ms of CPU, and any
+  client could keep a core busy with such requests. It now takes about
+  1.4 ms. The table is built from the book at compile time, so the book
+  still decides every code.
 
 ## 0.3.1 - 2026-12-24
 

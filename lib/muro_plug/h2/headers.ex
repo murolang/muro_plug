@@ -20,7 +20,7 @@ defmodule MuroPlug.H2.Headers do
   # encoded as never-indexed literals and are never stored in `EncTable`.
   # `encode/1` remains as a stateless encoder for standalone callers.
 
-  alias MuroPlug.H2.{Hpack, Sem}
+  alias MuroPlug.H2.{Hpack, Huffman, Sem}
 
   @max_string 65_536 |> div(2)
   @max_enc_table 4_096
@@ -122,7 +122,7 @@ defmodule MuroPlug.H2.Headers do
     do: {:ok, table, :lists.reverse(acc), hs}
 
   defp walk_keep(table, block, off, size, seen, mode, max, acc, n, hs) do
-    fld = Hpack.parseField(block, off, table.count, table.limit, seen)
+    fld = parse_field(block, off, table, seen)
 
     case Hpack.fldSt(fld) do
       0 ->
@@ -214,7 +214,7 @@ defmodule MuroPlug.H2.Headers do
     do: {:ok, table, [], Sem.hsInit()}
 
   defp walk_drop(table, block, off, size, seen) do
-    fld = Hpack.parseField(block, off, table.count, table.limit, seen)
+    fld = parse_field(block, off, table, seen)
 
     case Hpack.fldSt(fld) do
       0 ->
@@ -282,27 +282,61 @@ defmodule MuroPlug.H2.Headers do
   defp string(_block, _off, len, _huff) when len > @max_string, do: {:error, 9}
 
   defp string(block, off, len, _huff) do
-    huff_decode(binary_part(block, off, len), Hpack.hdStart(), <<>>)
-  end
-
-  defp huff_decode(<<>>, st, acc) do
-    case Hpack.huffEnd(st) do
-      0 -> {:ok, acc}
-      _ -> {:error, 9}
+    case Huffman.decode(binary_part(block, off, len)) do
+      {:ok, value} -> {:ok, value}
+      :error -> {:error, 9}
     end
   end
 
-  defp huff_decode(<<b, rest::binary>>, st, acc) do
-    st = Hpack.huffOctet(st, b)
+  # The book's `parseField`, minus one pass over each Huffman string: it
+  # decodes a string to check it, and `string/4` decodes it again to read it
+  # and rejects the same strings. So literals are read here with the book's
+  # own integer, index and bounds rules.
+  defp parse_field(block, off, table, seen) do
+    case Hpack.repOf(Hpack.oct(block, off)) do
+      :repIncremental -> parse_literal(block, off, 1, 6, table)
+      :repNever -> parse_literal(block, off, 3, 4, table)
+      :repWithout -> parse_literal(block, off, 4, 4, table)
+      _no_strings -> Hpack.parseField(block, off, table.count, table.limit, seen)
+    end
+  end
 
-    acc =
-      case Hpack.hdCount(st) do
-        0 -> acc
-        1 -> <<acc::binary, Hpack.hdSym1(st)>>
-        _ -> <<acc::binary, Hpack.hdSym1(st), Hpack.hdSym2(st)>>
-      end
+  defp parse_literal(block, off, rep, prefix, table) do
+    case Hpack.decodeInt(block, off, prefix) do
+      {:intres, 0, 0, next} ->
+        case read_string(block, next) do
+          {:str, 0, name_off, name_len, huff, next} ->
+            literal_value(block, off, rep, 0, {name_off, name_len, huff}, next)
 
-    huff_decode(rest, st, acc)
+          {:str, st, _, _, _, _} ->
+            Hpack.fldFail(st, rep, off)
+        end
+
+      {:intres, 0, idx, next} ->
+        case Hpack.indexSt(idx, table.count) do
+          0 -> literal_value(block, off, rep, idx, {0, 0, 0}, next)
+          st -> Hpack.fldFail(st, rep, off)
+        end
+
+      {:intres, st, _, _} ->
+        Hpack.fldFail(st, rep, off)
+    end
+  end
+
+  defp literal_value(block, off, rep, idx, {name_off, name_len, name_huff}, next) do
+    case read_string(block, next) do
+      {:str, 0, value_off, value_len, huff, next} ->
+        {:fld, 0, rep, idx, name_off, name_len, name_huff, value_off, value_len, huff, next}
+
+      {:str, st, _, _, _, _} ->
+        Hpack.fldFail(st, rep, off)
+    end
+  end
+
+  # `strBody` checks Huffman strings only when told the string is one.
+  defp read_string(block, off) do
+    str = Hpack.strBody(block, 0, Hpack.decodeInt(block, off, 7))
+    put_elem(str, 4, Hpack.bitOf(Hpack.oct(block, off), 128))
   end
 
   # A static entry, a dynamic one, or a connection COMPRESSION_ERROR.

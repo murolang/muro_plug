@@ -1,7 +1,7 @@
 defmodule MuroPlug.H2ConnectionTest do
   use ExUnit.Case, async: true
 
-  alias MuroPlug.H2.{Connection, Frame, Headers}
+  alias MuroPlug.H2.{Connection, Frame, Headers, Hpack, Huffman}
   alias MuroPlug.H2Raw
 
   # The pure connection value: bytes in, bytes and events out.
@@ -299,6 +299,40 @@ defmodule MuroPlug.H2ConnectionTest do
       assert {:ok, _t, f2, _} = Headers.decode(t, IO.iodata_to_binary(b2), :mRequest, true, 128)
       assert {":path", "/b"} in f2
       assert {"x-k", "a-long-value"} in f2
+    end
+
+    test "decode/5 reads a full block of Huffman strings in few reductions" do
+      value = String.duplicate("0", 52_000)
+      fields = [{"x", value}, {"y", value}]
+      {block, _} = HPAX.encode(:no_store, fields, HPAX.new(4096, huffman_encoding: :always))
+      block = IO.iodata_to_binary(block)
+
+      {:reductions, before} = Process.info(self(), :reductions)
+      result = Headers.decode(Headers.new_table(4096), block, :mRequest, true, 128)
+      {:reductions, later} = Process.info(self(), :reductions)
+
+      assert {:ok, _table, ^fields, _} = result
+      assert later - before < 20 * byte_size(block)
+    end
+
+    test "Huffman.decode/1 answers as the book does" do
+      book = fn coded ->
+        if Hpack.huffCheck(coded) == 0, do: {:ok, Hpack.huffDecode(coded)}, else: :error
+      end
+
+      pairs = for a <- 0..255, b <- 0..255, do: <<a, b>>
+      symbols = for s <- 0..255, do: Hpack.huffEncode(<<s, s>>)
+      :rand.seed(:exsss, {1, 2, 3})
+
+      strings =
+        for _ <- 1..500,
+            coded = Hpack.huffEncode(:rand.bytes(:rand.uniform(40))),
+            variant <- [coded, binary_part(coded, 0, byte_size(coded) - 1), coded <> <<255, 255>>],
+            do: variant
+
+      for coded <- pairs ++ symbols ++ strings do
+        assert Huffman.decode(coded) == book.(coded)
+      end
     end
 
     test "decode/5 refuses an index outside the tables" do
