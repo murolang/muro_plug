@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 - 2026-12-24
+## 0.3.2 - 2026-12-25
 
 * `idle_timeout: :infinity` keeps an idle HTTP/1.1 or HTTP/2 connection
   open. The value is a legal Thousand Island read timeout, and the
