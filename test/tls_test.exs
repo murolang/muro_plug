@@ -642,6 +642,56 @@ defmodule MuroPlug.TLSTest do
       refute Keyword.has_key?(tls, :otp_app)
       refute Keyword.has_key?(tls, :cipher_suite)
     end
+
+    test ":idle_timeout accepts :infinity and rejects other non-integers" do
+      assert opts!(idle_timeout: :infinity)[:read_timeout] == :infinity
+      assert opts!(idle_timeout: 0)[:read_timeout] == 0
+      assert opts!(idle_timeout: :infinity)[:handler_options].idle_timeout == :infinity
+
+      for bad <- [-1, 1.5, :never, "infinity"] do
+        assert_raise ArgumentError, ~r/invalid :idle_timeout #{inspect(bad)}/, fn ->
+          opts!(idle_timeout: bad)
+        end
+      end
+    end
+
+    test ":http_1_options validates :clear_process_dict and defaults to true" do
+      assert opts!([])[:handler_options].clear_process_dict == true
+      assert opts!(http_1_options: [])[:handler_options].clear_process_dict == true
+
+      assert opts!(http_1_options: [clear_process_dict: false])[:handler_options].clear_process_dict ==
+               false
+
+      assert_raise ArgumentError, ~r/invalid :http_1_options :bad/, fn ->
+        opts!(http_1_options: :bad)
+      end
+
+      assert_raise ArgumentError, ~r/unknown :http_1_options \[:nope\]/, fn ->
+        opts!(http_1_options: [nope: true])
+      end
+
+      assert_raise ArgumentError, ~r/:clear_process_dict must be a boolean, got :yes/, fn ->
+        opts!(http_1_options: [clear_process_dict: :yes])
+      end
+    end
+
+    test ":finish_on_rst is a boolean inside :http2_options and defaults to absent" do
+      refute Map.has_key?(opts!([])[:handler_options].http2, :finish_on_rst)
+
+      assert opts!(http2_options: [finish_on_rst: false])[:handler_options].http2[:finish_on_rst] ==
+               false
+
+      assert opts!(http2_options: [finish_on_rst: true, max_fields: 64])[:handler_options].http2 ==
+               %{finish_on_rst: true, max_fields: 64, max_body: 8_000_000}
+
+      assert_raise ArgumentError, ~r/:finish_on_rst must be a boolean, got 1/, fn ->
+        opts!(http2_options: [finish_on_rst: 1])
+      end
+
+      assert_raise ArgumentError, ~r/unknown :http2_options \[:nope\]/, fn ->
+        opts!(http2_options: [finish_on_rst: true, nope: 1])
+      end
+    end
   end
 
   defp drain(s, acc \\ <<>>) do
