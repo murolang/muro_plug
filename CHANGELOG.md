@@ -2,6 +2,47 @@
 
 ## 0.3.2 - 2026-12-24
 
+* `idle_timeout: :infinity` keeps an idle HTTP/1.1 or HTTP/2 connection
+  open. The value is a legal Thousand Island read timeout, and the
+  receive loops already treated it as "no timer". The emitted step
+  still needs a number, so it is given `0` (its `wake` field is not
+  read) and the loops keep `:infinity`. Any other non-integer, or a
+  negative number, raises `ArgumentError` at startup. `terminate/2`
+  on a connection that failed before its state was built no longer
+  raises `key :span not found` over the original error.
+* HTTP/1.1 answers `Plug.Exception.status/1` when a Plug raises, as
+  HTTP/2 already did. A malformed JSON body is 400 and a body past
+  the parser's limit is 413, with an empty body and `content-length: 0`.
+  The connection closes, because the request body may be unconsumed.
+  A response that had already begun does not get a second status line.
+  The exception is logged at `:error` only when that status is 500 or
+  more, which is the status the client was sent.
+* An HTTP/2 exception whose status is 500 or more is logged at `:error`
+  with its stacktrace whether or not the response had already begun.
+  Phoenix and `Plug.ErrorHandler` send the error page and then raise
+  again so the server will log it. A 4xx and a body error stay quiet.
+* `[:muro_plug, :request, :start]` on HTTP/2 is emitted in the stream
+  worker, before the Plug runs, and the worker emits `:stop` or
+  `:exception` after the Plug returns. A telemetry handler can store
+  a value in the process on `:start` and the Plug will see it, as it
+  does on HTTP/1.1. The connection still ends the span, exactly once,
+  when the worker is stopped halfway or an async write outlives the
+  worker. If the worker never ran, the connection emits `:start` and
+  then the ending.
+* `:http2_options` `:finish_on_rst` (default `false`) controls a client
+  `RST_STREAM`. `false` stops that stream's Plug, which limits what a
+  client can cost by opening streams and resetting them. `true` lets
+  the Plug finish and discards what it writes after the reset. A Plug
+  can also finish under the default with `Process.flag(:trap_exit, true)`:
+  the reset arrives as an exit message and later writes are discarded.
+* HTTP/1.1 keep-alive requests no longer share the process dictionary.
+  Before each request the connection restores the keys it had after
+  setup, plus `$ancestors`, `$initial_call`, and `$process_label`.
+  Logger metadata and anything else a request stored are gone for the
+  next one. `:http_1_options` `:clear_process_dict` defaults to `true`;
+  `false` leaves the dictionary alone. Unknown keys and non-booleans
+  raise `ArgumentError`. HTTP/2 is unchanged, because each stream has
+  its own process.
 * Idle connections hibernate. A new `:hibernate_after` option sets how
   many milliseconds a connection process may sit idle before it
   hibernates, which garbage collects it and shrinks its heap to a
