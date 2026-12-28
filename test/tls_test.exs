@@ -581,7 +581,8 @@ defmodule MuroPlug.TLSTest do
         {:max_concurrent_streams, 0, 4_294_967_295, [-1, 4_294_967_296]},
         {:header_table_size, 0, 4_294_967_295, [-1, 4_294_967_296]},
         {:max_header_block, 1, 4_294_967_295, [0, 4_294_967_296]},
-        {:max_fields, 1, 4_294_967_295, [0, 4_294_967_296]}
+        {:max_fields, 1, 4_294_967_295, [0, 4_294_967_296]},
+        {:max_header_continuations, 0, 4_294_967_295, [-1, 4_294_967_296]}
       ]
 
       for {k, lo, hi, bads} <- bounds do

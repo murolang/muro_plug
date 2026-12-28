@@ -158,7 +158,9 @@ defmodule MuroPlug do
       (`16_384`, `16_384..16_777_215`), `:header_table_size` (`4_096`,
       `0..2^32-1`), `:max_header_block` (`65_536`, octets of one header
       block, `1..2^32-1`), `:max_fields` (`128`, fields in one
-      header block, `1..2^32-1`), and `:finish_on_rst` (`false`).
+      header block, `1..2^32-1`), `:max_header_continuations` (`32`,
+      `CONTINUATION` frames in one header block, `0..2^32-1`), and
+      `:finish_on_rst` (`false`).
       With `:finish_on_rst` left `false`, a client's `RST_STREAM`
       stops that stream's Plug where it is (and the processes linked
       to it). `true` lets the Plug run to completion and discards
@@ -291,6 +293,7 @@ defmodule MuroPlug do
     :header_table_size,
     :max_header_block,
     :max_fields,
+    :max_header_continuations,
     :finish_on_rst
   ]
 
@@ -305,7 +308,8 @@ defmodule MuroPlug do
     max_frame_size: 16_384..0xFFFFFF,
     header_table_size: 0..0xFFFFFFFF,
     max_header_block: 1..0xFFFFFFFF,
-    max_fields: 1..0xFFFFFFFF
+    max_fields: 1..0xFFFFFFFF,
+    max_header_continuations: 0..0xFFFFFFFF
   }
 
   @doc "A child spec for a MuroPlug server."

@@ -548,7 +548,8 @@ HTTP/2 is on unless `http2: false`:
   `:connection_window` (1_048_576, `65_535..2^31-1`), `:max_frame_size`
   (16_384, `16_384..16_777_215`), `:header_table_size` (4_096,
   `0..2^32-1`), `:max_header_block` (65_536 octets, `1..2^32-1`),
-  `:max_fields` (128, `1..2^32-1`), and `:finish_on_rst` (`false`).
+  `:max_fields` (128, `1..2^32-1`), `:max_header_continuations` (32,
+  `0..2^32-1`), and `:finish_on_rst` (`false`).
   Integer values outside those ranges, or a `:finish_on_rst` that is
   not a boolean, raise `ArgumentError` at startup.
   `:max_body` (413) and `:idle_timeout` (GOAWAY NO_ERROR when no stream

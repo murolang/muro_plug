@@ -55,6 +55,10 @@ defmodule MuroPlug.H2.Connection do
 
   @rst_window_ms 10_000
   @rst_limit 1_000
+  @ping_limit 64
+  @settings_limit 64
+  @max_settings_params 64
+  @empty_limit 32
   # RFC 9113 6.5.2: SETTINGS_HEADER_TABLE_SIZE.
   @set_header_table 1
   # RFC 9113 6.9: a WINDOW_UPDATE increment is a 31-bit integer.
@@ -68,6 +72,7 @@ defmodule MuroPlug.H2.Connection do
               recv_win: 0,
               hdr: [],
               hdr_len: 0,
+              hdr_conts: 0,
               hdr_es: false,
               fields: nil,
               headers_done: false,
@@ -118,7 +123,10 @@ defmodule MuroPlug.H2.Connection do
             # header is not a body byte. Cleared by `take_resp/1`.
             resp_out: [],
             events: [],
-            rsts: {0, 0}
+            rsts: {0, nil},
+            pings: {0, nil},
+            settings_frames: {0, nil},
+            consec_empty: 0
 
   @type t :: %__MODULE__{}
 
@@ -131,6 +139,7 @@ defmodule MuroPlug.H2.Connection do
     connection_window: 1_048_576,
     max_header_block: 65_536,
     max_fields: 128,
+    max_header_continuations: 32,
     out_pause: 1_048_576
   }
 
@@ -639,7 +648,7 @@ defmodule MuroPlug.H2.Connection do
         goaway(c, code)
 
       cls == :clsIgnore ->
-        c
+        count_empty_frame(c)
 
       cls == :clsStream ->
         stream_error_frame(c, ty, flags, sid, code, payload)
@@ -686,9 +695,12 @@ defmodule MuroPlug.H2.Connection do
   defp dispatch(c, @settings, flags, _sid, payload), do: on_settings(c, flags, payload)
 
   defp dispatch(c, @ping, flags, _sid, payload) do
-    if Frame.has(flags, Frame.flagAck()),
-      do: c,
-      else: put_frame(c, @ping, Frame.flagAck(), 0, payload)
+    if Frame.has(flags, Frame.flagAck()) do
+      c
+    else
+      c = count_rate(c, :pings, @ping_limit)
+      if c.goaway != nil, do: c, else: put_frame(c, @ping, Frame.flagAck(), 0, payload)
+    end
   end
 
   defp dispatch(c, @goaway_frame, _flags, _sid, _payload), do: %{c | peer_goaway: true}
@@ -798,13 +810,22 @@ defmodule MuroPlug.H2.Connection do
           Frame.has(flags, Frame.flagAck()) ->
             c
 
-          true ->
-            case apply_settings(c, payload) do
-              {:ok, c} ->
-                put_frame(%{c | saw_settings: true}, @settings, Frame.flagAck(), 0, <<>>)
+          byte_size(payload) > @max_settings_params * 6 ->
+            goaway(c, @enhance_your_calm)
 
-              {:error, c} ->
-                c
+          true ->
+            c = count_rate(c, :settings_frames, @settings_limit)
+
+            if c.goaway != nil do
+              c
+            else
+              case apply_settings(c, payload) do
+                {:ok, c} ->
+                  put_frame(%{c | saw_settings: true}, @settings, Frame.flagAck(), 0, <<>>)
+
+                {:error, c} ->
+                  c
+              end
             end
         end
 
@@ -915,7 +936,7 @@ defmodule MuroPlug.H2.Connection do
                     headers_done: true
                 }
 
-                start_new_request(c, s, fields, es)
+                start_new_request(reset_empty(c), s, fields, es)
 
               _fault ->
                 c |> put_stream(s) |> stream_rst(s, Sem.hsCode(hs))
@@ -995,6 +1016,10 @@ defmodule MuroPlug.H2.Connection do
   defp put_block_drop(c, sid), do: put_stream_update(c, sid, &%{&1 | block_drop: true})
 
   # Add a HEADERS or CONTINUATION fragment; END_HEADERS finishes the block.
+  defp take_hdr_frag(%__MODULE__{goaway: g} = c, _sid, _flags, _payload, _headers_frame?)
+       when g != nil,
+       do: c
+
   defp take_hdr_frag(c, sid, flags, payload, headers_frame?) do
     case fragment(payload, flags, headers_frame?) do
       :error ->
@@ -1002,13 +1027,18 @@ defmodule MuroPlug.H2.Connection do
 
       {:ok, frag} ->
         s = fetch(c, sid)
-        s = if headers_frame?, do: %{s | hdr_es: Frame.has(flags, Frame.flagEndStream())}, else: s
+
+        {s, conts} =
+          if headers_frame?,
+            do: {%{s | hdr_es: Frame.has(flags, Frame.flagEndStream())}, 0},
+            else: {s, s.hdr_conts + 1}
+
         size = s.hdr_len + byte_size(frag)
 
-        if size > c.cfg.max_header_block do
+        if conts > c.cfg.max_header_continuations or size > c.cfg.max_header_block do
           goaway(c, @enhance_your_calm)
         else
-          c = put_stream(c, %{s | hdr: [frag | s.hdr], hdr_len: size})
+          c = put_stream(c, %{s | hdr: [frag | s.hdr], hdr_len: size, hdr_conts: conts})
           if Frame.has(flags, Frame.flagEndHeaders()), do: finish_block(c, sid), else: c
         end
     end
@@ -1049,7 +1079,7 @@ defmodule MuroPlug.H2.Connection do
         parts -> parts |> :lists.reverse() |> IO.iodata_to_binary()
       end
 
-    s = %{s | hdr: [], hdr_len: 0, block_drop: false}
+    s = %{s | hdr: [], hdr_len: 0, hdr_conts: 0, block_drop: false}
     c = put_stream(c, s)
 
     if trailer and not s.hdr_es do
@@ -1070,6 +1100,7 @@ defmodule MuroPlug.H2.Connection do
   end
 
   defp block_accepted(c, s, trailer) do
+    c = reset_empty(c)
     c = if trailer, do: c, else: start_request(c, s)
     s = fetch(c, s.id)
 
@@ -1209,33 +1240,39 @@ defmodule MuroPlug.H2.Connection do
         goaway(c, @protocol_error)
 
       {:ok, data, pad} ->
-        sw = if s, do: s.recv_win, else: Sem.defaultWindow()
-        acct = Sem.dataRecv(wrap(c.recv_conn), wrap(sw), flen)
+        c = count_empty_data(c, data, flags)
 
-        case Sem.acctClass(acct) do
-          3 ->
-            goaway(c, Sem.acctCode(acct))
+        if c.goaway != nil do
+          c
+        else
+          sw = if s, do: s.recv_win, else: Sem.defaultWindow()
+          acct = Sem.dataRecv(wrap(c.recv_conn), wrap(sw), flen)
 
-          2 ->
-            # Past the stream's window only: the connection window still
-            # paid for the octets.
-            c = %{c | recv_conn: signed(Sem.acctConn(acct))} |> conn_credit(flen)
+          case Sem.acctClass(acct) do
+            3 ->
+              goaway(c, Sem.acctCode(acct))
 
-            cond do
-              c.goaway != nil -> c
-              s != nil -> stream_rst(c, s, Sem.acctCode(acct))
-              true -> emit_rst(c, sid, Sem.acctCode(acct))
-            end
+            2 ->
+              # Past the stream's window only: the connection window still
+              # paid for the octets.
+              c = %{c | recv_conn: signed(Sem.acctConn(acct))} |> conn_credit(flen)
 
-          _ ->
-            c = %{c | recv_conn: signed(Sem.acctConn(acct))} |> conn_credit(flen)
+              cond do
+                c.goaway != nil -> c
+                s != nil -> stream_rst(c, s, Sem.acctCode(acct))
+                true -> emit_rst(c, sid, Sem.acctCode(acct))
+              end
 
-            if s == nil or c.goaway != nil do
-              c
-            else
-              s = %{fetch(c, sid) | recv_win: signed(Sem.acctStream(acct))}
-              body_data(put_stream(c, s), s, flags, data, pad)
-            end
+            _ ->
+              c = %{c | recv_conn: signed(Sem.acctConn(acct))} |> conn_credit(flen)
+
+              if s == nil or c.goaway != nil do
+                c
+              else
+                s = %{fetch(c, sid) | recv_win: signed(Sem.acctStream(acct))}
+                body_data(put_stream(c, s), s, flags, data, pad)
+              end
+          end
         end
     end
   end
@@ -1675,7 +1712,10 @@ defmodule MuroPlug.H2.Connection do
     end
   end
 
-  defp emit_rst(c, sid, code), do: put_frame(c, @rst_stream, 0, sid, <<code::32>>)
+  defp emit_rst(c, sid, code) do
+    c = if code == @no_error, do: c, else: count_reset(c)
+    if c.goaway != nil, do: c, else: put_frame(c, @rst_stream, 0, sid, <<code::32>>)
+  end
 
   # Drop finished streams. Their ids stay closed through `last_sid`. An
   # open header block keeps every slot: its fields must still reach the
@@ -1709,14 +1749,36 @@ defmodule MuroPlug.H2.Connection do
 
   defp maybe_close(c), do: c
 
-  # Rapid reset (CVE-2023-44487): too many peer RST_STREAMs in a window.
-  defp count_reset(c) do
+  # Rapid reset (CVE-2023-44487) and MadeYouReset (CVE-2025-8671):
+  # too many peer RST_STREAMs or server error RST_STREAMs in a window.
+  defp count_reset(c), do: count_rate(c, :rsts, @rst_limit)
+
+  defp count_rate(c, field, limit) do
     now = System.monotonic_time(:millisecond)
-    {n, start} = c.rsts
-    {n, start} = if now - start > @rst_window_ms, do: {0, now}, else: {n, start}
-    c = %{c | rsts: {n + 1, start}}
-    if n + 1 > @rst_limit, do: goaway(c, @enhance_your_calm), else: c
+    {n, start} = Map.fetch!(c, field)
+
+    {n, start} =
+      if start == nil or now - start > @rst_window_ms, do: {0, now}, else: {n, start}
+
+    c = Map.put(c, field, {n + 1, start})
+    if n + 1 > limit, do: goaway(c, @enhance_your_calm), else: c
   end
+
+  defp count_empty_data(c, data, flags) do
+    if byte_size(data) == 0 and not Frame.has(flags, Frame.flagEndStream()) do
+      count_empty_frame(c)
+    else
+      reset_empty(c)
+    end
+  end
+
+  defp count_empty_frame(%__MODULE__{consec_empty: n} = c) do
+    n = n + 1
+    if n > @empty_limit, do: goaway(c, @enhance_your_calm), else: %{c | consec_empty: n}
+  end
+
+  defp reset_empty(%__MODULE__{consec_empty: 0} = c), do: c
+  defp reset_empty(c), do: %{c | consec_empty: 0}
 
   ## Output
 
