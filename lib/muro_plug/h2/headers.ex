@@ -25,6 +25,7 @@ defmodule MuroPlug.H2.Headers do
   @max_string 65_536 |> div(2)
   @max_enc_table 4_096
   @max_index_entry 512
+  @max_table_updates 8
 
   defmodule Table do
     @moduledoc false
@@ -111,17 +112,18 @@ defmodule MuroPlug.H2.Headers do
   @spec decode(Table.t(), binary(), :mRequest | :mTrailer, boolean(), pos_integer()) ::
           {:ok, Table.t(), fields(), tuple()} | {:error, non_neg_integer()}
   def decode(%Table{} = table, block, mode, true, max_fields) when is_binary(block) do
-    walk_keep(table, block, 0, byte_size(block), false, mode, max_fields, [], 0, Sem.hsInit())
+    walk_keep(table, block, 0, byte_size(block), false, mode, max_fields, [], 0, 0, Sem.hsInit())
   end
 
-  def decode(%Table{} = table, block, _mode, false, _max_fields) when is_binary(block) do
-    walk_drop(table, block, 0, byte_size(block), false)
+  def decode(%Table{} = table, block, _mode, false, max_fields) when is_binary(block) do
+    walk_drop(table, block, 0, byte_size(block), false, max_fields, 0, 0)
   end
 
-  defp walk_keep(table, _block, off, size, _seen, _mode, _max, acc, _n, hs) when off >= size,
-    do: {:ok, table, :lists.reverse(acc), hs}
+  defp walk_keep(table, _block, off, size, _seen, _mode, _max, acc, _n, _updates, hs)
+       when off >= size,
+       do: {:ok, table, :lists.reverse(acc), hs}
 
-  defp walk_keep(table, block, off, size, seen, mode, max, acc, n, hs) do
+  defp walk_keep(table, block, off, size, seen, mode, max, acc, n, updates, hs) do
     fld = parse_field(block, off, table, seen)
 
     case Hpack.fldSt(fld) do
@@ -133,7 +135,7 @@ defmodule MuroPlug.H2.Headers do
         if next <= off or next > size do
           {:error, 9}
         else
-          step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, rep, idx, next)
+          step_keep(table, block, size, seen, mode, max, acc, n, updates, hs, fld, rep, idx, next)
         end
 
       st ->
@@ -142,7 +144,26 @@ defmodule MuroPlug.H2.Headers do
   end
 
   # Dynamic table size update (representation 2).
-  defp step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, 2, new_cap, next) do
+  defp step_keep(
+         _table,
+         _block,
+         _size,
+         _seen,
+         _mode,
+         _max,
+         _acc,
+         _n,
+         updates,
+         _hs,
+         _fld,
+         2,
+         _new_cap,
+         _next
+       )
+       when updates >= @max_table_updates,
+       do: {:error, 11}
+
+  defp step_keep(table, block, size, seen, mode, max, acc, n, updates, hs, fld, 2, new_cap, next) do
     walk_keep(
       set_cap(table, new_cap),
       block,
@@ -153,16 +174,32 @@ defmodule MuroPlug.H2.Headers do
       max,
       acc,
       n,
+      updates + 1,
       hs
     )
   end
 
-  defp step_keep(_table, _block, _size, _seen, _mode, max, _acc, n, _hs, _fld, _rep, _idx, _next)
+  defp step_keep(
+         _table,
+         _block,
+         _size,
+         _seen,
+         _mode,
+         max,
+         _acc,
+         n,
+         _updates,
+         _hs,
+         _fld,
+         _rep,
+         _idx,
+         _next
+       )
        when n >= max,
        do: {:error, 11}
 
   # Indexed field (representation 0): the common case on warm connections.
-  defp step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, 0, idx, next) do
+  defp step_keep(table, block, size, seen, mode, max, acc, n, updates, hs, fld, 0, idx, next) do
     case lookup(table, idx) do
       {:ok, name, value} ->
         walk_keep(
@@ -175,6 +212,7 @@ defmodule MuroPlug.H2.Headers do
           max,
           [{name, value} | acc],
           n + 1,
+          updates,
           Sem.fieldStep(mode, hs, name, value)
         )
 
@@ -184,7 +222,7 @@ defmodule MuroPlug.H2.Headers do
   end
 
   # Literal field (representations 1, 3, 4).
-  defp step_keep(table, block, size, seen, mode, max, acc, n, hs, fld, rep, idx, next) do
+  defp step_keep(table, block, size, seen, mode, max, acc, n, updates, hs, fld, rep, idx, next) do
     with {:ok, name} <- field_name(table, block, fld, idx),
          {:ok, value} <-
            string(
@@ -205,15 +243,16 @@ defmodule MuroPlug.H2.Headers do
         max,
         [{name, value} | acc],
         n + 1,
+        updates,
         Sem.fieldStep(mode, hs, name, value)
       )
     end
   end
 
-  defp walk_drop(table, _block, off, size, _seen) when off >= size,
+  defp walk_drop(table, _block, off, size, _seen, _max, _n, _updates) when off >= size,
     do: {:ok, table, [], Sem.hsInit()}
 
-  defp walk_drop(table, block, off, size, seen) do
+  defp walk_drop(table, block, off, size, seen, max, n, updates) do
     fld = parse_field(block, off, table, seen)
 
     case Hpack.fldSt(fld) do
@@ -225,13 +264,7 @@ defmodule MuroPlug.H2.Headers do
         if next <= off or next > size do
           {:error, 9}
         else
-          case step_drop(table, block, fld, rep, idx) do
-            {:ok, table} ->
-              walk_drop(table, block, next, size, Hpack.seenAfter(seen, fld))
-
-            {:error, _} = err ->
-              err
-          end
+          step_drop(table, block, size, seen, max, n, updates, fld, rep, idx, next)
         end
 
       st ->
@@ -239,16 +272,38 @@ defmodule MuroPlug.H2.Headers do
     end
   end
 
-  defp step_drop(table, _block, _fld, 2, new_cap), do: {:ok, set_cap(table, new_cap)}
+  defp step_drop(_table, _block, _size, _seen, _max, _n, updates, _fld, 2, _new_cap, _next)
+       when updates >= @max_table_updates,
+       do: {:error, 11}
 
-  defp step_drop(table, _block, _fld, 0, idx) do
+  defp step_drop(table, block, size, seen, max, n, updates, fld, 2, new_cap, next) do
+    walk_drop(
+      set_cap(table, new_cap),
+      block,
+      next,
+      size,
+      Hpack.seenAfter(seen, fld),
+      max,
+      n,
+      updates + 1
+    )
+  end
+
+  defp step_drop(_table, _block, _size, _seen, max, n, _updates, _fld, _rep, _idx, _next)
+       when n >= max,
+       do: {:error, 11}
+
+  defp step_drop(table, block, size, seen, max, n, updates, fld, 0, idx, next) do
     case lookup(table, idx) do
-      {:ok, _name, _value} -> {:ok, table}
-      {:error, _} = err -> err
+      {:ok, _name, _value} ->
+        walk_drop(table, block, next, size, Hpack.seenAfter(seen, fld), max, n + 1, updates)
+
+      {:error, _} = err ->
+        err
     end
   end
 
-  defp step_drop(table, block, fld, rep, idx) do
+  defp step_drop(table, block, size, seen, max, n, updates, fld, rep, idx, next) do
     with {:ok, name} <- field_name(table, block, fld, idx),
          {:ok, value} <-
            string(
@@ -257,7 +312,8 @@ defmodule MuroPlug.H2.Headers do
              Hpack.fldValueLen(fld),
              Hpack.fldValueHuff(fld)
            ) do
-      {:ok, if(rep == 1, do: add(table, name, value), else: table)}
+      table = if rep == 1, do: add(table, name, value), else: table
+      walk_drop(table, block, next, size, Hpack.seenAfter(seen, fld), max, n + 1, updates)
     end
   end
 

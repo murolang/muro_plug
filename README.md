@@ -9,7 +9,7 @@ protocol facts of a connection. Any Plug, or a
 
 ## Status
 
-Version 0.3.2: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
+Version 0.3.3: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
 on by default (ALPN `"h2"` over TLS and h2c with prior knowledge over TCP,
 next to HTTP/1.1 on the same port), and WebSockets (RFC 6455, through
 `WebSock`) over HTTP/1.1: `ws://` and `wss://`, including Phoenix channels
@@ -26,7 +26,7 @@ Add the [Hex](https://hex.pm/packages/muro_plug) dependency:
 ```elixir
 def deps do
   [
-    {:muro_plug, "~> 0.3.2"}
+    {:muro_plug, "~> 0.3.3"}
   ]
 end
 ```
@@ -548,7 +548,8 @@ HTTP/2 is on unless `http2: false`:
   `:connection_window` (1_048_576, `65_535..2^31-1`), `:max_frame_size`
   (16_384, `16_384..16_777_215`), `:header_table_size` (4_096,
   `0..2^32-1`), `:max_header_block` (65_536 octets, `1..2^32-1`),
-  `:max_fields` (128, `1..2^32-1`), and `:finish_on_rst` (`false`).
+  `:max_fields` (128, `1..2^32-1`), `:max_header_continuations` (32,
+  `0..2^32-1`), and `:finish_on_rst` (`false`).
   Integer values outside those ranges, or a `:finish_on_rst` that is
   not a boolean, raise `ArgumentError` at startup.
   `:max_body` (413) and `:idle_timeout` (GOAWAY NO_ERROR when no stream

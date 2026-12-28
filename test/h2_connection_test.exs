@@ -35,8 +35,11 @@ defmodule MuroPlug.H2ConnectionTest do
   end
 
   test "config/1 fills in the defaults" do
-    assert %{max_concurrent_streams: 100, max_body: 8_000_000} = Connection.config(%{})
+    assert %{max_concurrent_streams: 100, max_body: 8_000_000, max_header_continuations: 32} =
+             Connection.config(%{})
+
     assert Connection.config(max_concurrent_streams: 3).max_concurrent_streams == 3
+    assert Connection.config(max_header_continuations: 8).max_header_continuations == 8
   end
 
   test "the preface and a SETTINGS are acknowledged" do
@@ -346,6 +349,56 @@ defmodule MuroPlug.H2ConnectionTest do
                )
     end
 
+    test "decode/5 caps dynamic table size updates and enforces max_fields on dropped blocks" do
+      # 9 consecutive Dynamic Table Size Updates (0x20 = size 0) exceed the cap of 8.
+      assert {:error, 11} =
+               Headers.decode(
+                 Headers.new_table(4096),
+                 :binary.copy(<<0x20>>, 9),
+                 :mRequest,
+                 true,
+                 128
+               )
+
+      assert {:error, 11} =
+               Headers.decode(
+                 Headers.new_table(4096),
+                 :binary.copy(<<0x20>>, 9),
+                 :mRequest,
+                 false,
+                 128
+               )
+
+      # Up to 8 size updates are allowed.
+      assert {:ok, _, [], _} =
+               Headers.decode(
+                 Headers.new_table(4096),
+                 :binary.copy(<<0x20>>, 8),
+                 :mRequest,
+                 true,
+                 128
+               )
+
+      # Dropped blocks (keep = false) still enforce max_fields.
+      assert {:error, 11} =
+               Headers.decode(
+                 Headers.new_table(4096),
+                 :binary.copy(<<0x82>>, 5),
+                 :mRequest,
+                 false,
+                 4
+               )
+
+      assert {:ok, _, [], _} =
+               Headers.decode(
+                 Headers.new_table(4096),
+                 :binary.copy(<<0x82>>, 4),
+                 :mRequest,
+                 false,
+                 4
+               )
+    end
+
     test "encode_with_table/2 indexes repeated fields and stays in sync with HPAX" do
       fields = [
         {":status", "200"},
@@ -521,5 +574,284 @@ defmodule MuroPlug.H2ConnectionTest do
     assert {:reply, {:async, 1}, {:error, :closed}} in events
     assert {:cancel, 1} in events
     assert Connection.active(c) == 0
+  end
+
+  describe "CONTINUATION flood and frame-flood limits" do
+    defp ready_conn(opts \\ %{}) do
+      c = Connection.new(opts)
+      {_, c} = out(c)
+      c = Connection.input(c, H2Raw.preface() <> H2Raw.frame(:settings, 0, 0, <<>>))
+      {_, c} = out(c)
+      c
+    end
+
+    defp goaway_code(frames) do
+      Enum.find_value(frames, fn
+        {7, 0, 0, <<_::32, code::32>>} -> code
+        _ -> nil
+      end)
+    end
+
+    defp encode_fields(fields) do
+      {block, _} =
+        HPAX.encode(for({n, v} <- fields, do: {:no_store, n, v}), HPAX.new(4096))
+
+      IO.iodata_to_binary(block)
+    end
+
+    test "0-byte CONTINUATION flood without END_HEADERS trips GOAWAY ENHANCE_YOUR_CALM" do
+      c = ready_conn()
+      c = Connection.input(c, H2Raw.frame(:headers, 0, 1, <<>>))
+      refute Connection.closing?(c)
+
+      # Up to the default cap (32) stays open.
+      c =
+        Connection.input(
+          c,
+          for(_ <- 1..32, into: <<>>, do: H2Raw.frame(:continuation, 0, 1, <<>>))
+        )
+
+      refute Connection.closing?(c)
+
+      # The 33rd empty CONTINUATION triggers GOAWAY ENHANCE_YOUR_CALM (11).
+      c = Connection.input(c, H2Raw.frame(:continuation, 0, 1, <<>>))
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert goaway_code(fs) == 11
+    end
+
+    test "tiny non-empty CONTINUATION frames past the cap trip GOAWAY ENHANCE_YOUR_CALM" do
+      c = ready_conn(max_header_continuations: 4)
+      block = request_block("/tiny")
+      <<first::binary-size(1), rest::binary>> = block
+
+      # Even though total bytes are tiny (<< max_header_block), 5 CONTINUATIONs > 4.
+      frames =
+        [H2Raw.frame(:headers, 1, 1, first)] ++
+          for i <- 0..3 do
+            H2Raw.frame(:continuation, 0, 1, binary_part(rest, i, 1))
+          end ++
+          [H2Raw.frame(:continuation, 4, 1, binary_part(rest, 4, byte_size(rest) - 4))]
+
+      c = Connection.input(c, IO.iodata_to_binary(frames))
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert goaway_code(fs) == 11
+    end
+
+    test "max_header_continuations: 0 accepts single-frame HEADERS and rejects any CONTINUATION" do
+      c = ready_conn(max_header_continuations: 0)
+      c = Connection.input(c, H2Raw.frame(:headers, 5, 1, request_block("/single")))
+      refute Connection.closing?(c)
+      assert {[{:request, %{sid: 1, path: "/single"}}], c} = Connection.take_events(c)
+
+      c =
+        Connection.input(
+          c,
+          H2Raw.frame(:headers, 1, 3, <<>>) <>
+            H2Raw.frame(:continuation, 4, 3, request_block("/x"))
+        )
+
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert goaway_code(fs) == 11
+    end
+
+    test "multi-frame HEADERS and trailers with CONTINUATIONs within the cap succeed" do
+      c = ready_conn(max_header_continuations: 4)
+      req_block = encode_fields(H2Raw.get_fields("/trail", [], method: "POST"))
+
+      <<r0::binary-size(2), r1::binary-size(2), r2::binary-size(2), r3::binary-size(2),
+        r4::binary>> = req_block
+
+      # 1 HEADERS + 4 CONTINUATIONs (exact cap) with END_HEADERS on the 4th.
+      c =
+        Connection.input(
+          c,
+          H2Raw.frame(:headers, 0, 1, r0) <>
+            H2Raw.frame(:continuation, 0, 1, r1) <>
+            H2Raw.frame(:continuation, 0, 1, r2) <>
+            H2Raw.frame(:continuation, 0, 1, r3) <>
+            H2Raw.frame(:continuation, 4, 1, r4) <>
+            H2Raw.frame(:data, 0, 1, "payload")
+        )
+
+      refute Connection.closing?(c)
+
+      assert {[{:request, %{sid: 1, path: "/trail"}}, {:body, 1, {:data, "payload"}}], c} =
+               Connection.take_events(c)
+
+      # Trailers on the same stream using 4 CONTINUATIONs (counter must have reset).
+      tr_block = encode_fields([{"x-checksum", "deadbeef"}])
+
+      <<t0::binary-size(2), t1::binary-size(2), t2::binary-size(2), t3::binary-size(2),
+        t4::binary>> = tr_block
+
+      c =
+        Connection.input(
+          c,
+          H2Raw.frame(:headers, 1, 1, t0) <>
+            H2Raw.frame(:continuation, 0, 1, t1) <>
+            H2Raw.frame(:continuation, 0, 1, t2) <>
+            H2Raw.frame(:continuation, 0, 1, t3) <>
+            H2Raw.frame(:continuation, 4, 1, t4)
+        )
+
+      refute Connection.closing?(c)
+      assert {[{:body, 1, :eof}], _c} = Connection.take_events(c)
+    end
+
+    test "trailers exceeding max_header_continuations trip GOAWAY ENHANCE_YOUR_CALM" do
+      c = ready_conn(max_header_continuations: 2)
+      req_block = encode_fields(H2Raw.get_fields("/trail-flood", [], method: "POST"))
+
+      c =
+        Connection.input(
+          c,
+          H2Raw.frame(:headers, 4, 1, req_block) <> H2Raw.frame(:data, 0, 1, "hi")
+        )
+
+      refute Connection.closing?(c)
+      {_, c} = Connection.take_events(c)
+
+      c =
+        Connection.input(
+          c,
+          H2Raw.frame(:headers, 1, 1, <<>>) <>
+            H2Raw.frame(:continuation, 0, 1, <<>>) <>
+            H2Raw.frame(:continuation, 0, 1, <<>>) <>
+            H2Raw.frame(:continuation, 0, 1, <<>>)
+        )
+
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert goaway_code(fs) == 11
+    end
+
+    test "continuation counter resets between blocks across multiple streams" do
+      c = ready_conn(max_header_continuations: 3)
+      block = encode_fields(H2Raw.get_fields("/seq"))
+      <<p0::binary-size(2), p1::binary-size(2), p2::binary-size(2), p3::binary>> = block
+
+      # 5 streams x 3 CONTINUATIONs each = 15 CONTINUATIONs total (> cap of 3), all succeed.
+      c =
+        Enum.reduce([1, 3, 5, 7, 9], c, fn sid, c ->
+          c =
+            Connection.input(
+              c,
+              H2Raw.frame(:headers, 1, sid, p0) <>
+                H2Raw.frame(:continuation, 0, sid, p1) <>
+                H2Raw.frame(:continuation, 0, sid, p2) <>
+                H2Raw.frame(:continuation, 4, sid, p3)
+            )
+
+          refute Connection.closing?(c)
+          assert {[{:request, %{sid: ^sid, path: "/seq"}}], c} = Connection.take_events(c)
+          c
+        end)
+
+      assert Connection.active(c) == 5
+    end
+
+    test "block_drop path (refused stream) enforces max_header_continuations" do
+      c = ready_conn(max_concurrent_streams: 1, max_header_continuations: 3)
+      c = Connection.input(c, H2Raw.frame(:headers, 5, 1, request_block("/open")))
+      {_, c} = out(c)
+      {_, c} = Connection.take_events(c)
+
+      # Stream 3 is refused (block_drop: true) and flooded with empty CONTINUATIONs.
+      c =
+        Connection.input(
+          c,
+          H2Raw.frame(:headers, 1, 3, <<>>) <>
+            for(_ <- 1..4, into: <<>>, do: H2Raw.frame(:continuation, 0, 3, <<>>))
+        )
+
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert {3, 0, 3, <<7::32>>} in fs
+      assert goaway_code(fs) == 11
+    end
+
+    test "block_drop path (stream error HEADERS) enforces max_header_continuations" do
+      c = ready_conn(max_header_continuations: 2)
+      # PRIORITY flag (0x20) with self-dependency (sid 1 depends on sid 1) -> stream error.
+      bad_headers = H2Raw.frame(:headers, 0x20, 1, <<0::1, 1::31, 0>>)
+
+      c =
+        Connection.input(
+          c,
+          bad_headers <>
+            for(_ <- 1..3, into: <<>>, do: H2Raw.frame(:continuation, 0, 1, <<>>))
+        )
+
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert goaway_code(fs) == 11
+    end
+
+    test "empty DATA flood without END_STREAM trips GOAWAY ENHANCE_YOUR_CALM" do
+      c = ready_conn()
+      c = Connection.input(c, H2Raw.frame(:headers, 4, 1, request_block("/post")))
+      {_, c} = out(c)
+
+      # 32 empty DATA frames are tolerated, and a non-empty DATA frame resets the streak.
+      c =
+        Connection.input(
+          c,
+          for(_ <- 1..32, into: <<>>, do: H2Raw.frame(:data, 0, 1, <<>>)) <>
+            H2Raw.frame(:data, 0, 1, "x")
+        )
+
+      refute Connection.closing?(c)
+
+      # 33 consecutive empty DATA frames trigger GOAWAY ENHANCE_YOUR_CALM.
+      c =
+        Connection.input(
+          c,
+          for(_ <- 1..33, into: <<>>, do: H2Raw.frame(:data, 0, 1, <<>>))
+        )
+
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert goaway_code(fs) == 11
+    end
+
+    test "PING flood, SETTINGS flood, oversized SETTINGS, and MadeYouReset trip ENHANCE_YOUR_CALM" do
+      # PING flood (> 64 non-ACK PINGs).
+      c = ready_conn()
+
+      c =
+        Connection.input(c, for(_ <- 1..65, into: <<>>, do: H2Raw.frame(:ping, 0, 0, "12345678")))
+
+      assert Connection.closing?(c)
+      assert goaway_code(elem(out(c), 0)) == 11
+
+      # SETTINGS flood (> 64 non-ACK SETTINGS).
+      c = ready_conn()
+
+      c =
+        Connection.input(c, for(_ <- 1..65, into: <<>>, do: H2Raw.frame(:settings, 0, 0, <<>>)))
+
+      assert Connection.closing?(c)
+      assert goaway_code(elem(out(c), 0)) == 11
+
+      # SETTINGS with > 64 parameters (65 x 6 = 390 bytes).
+      c = ready_conn()
+      many_params = for _ <- 1..65, into: <<>>, do: <<4::16, 65_535::32>>
+      c = Connection.input(c, H2Raw.frame(:settings, 0, 0, many_params))
+      assert Connection.closing?(c)
+      assert goaway_code(elem(out(c), 0)) == 11
+
+      # MadeYouReset: > 1,000 server-emitted error RST_STREAMs (via malformed PRIORITY).
+      c = ready_conn()
+
+      bad_prios =
+        for i <- 1..1_001, into: <<>>, do: H2Raw.frame(:priority, 0, 2 * i - 1, <<0, 0, 0, 0>>)
+
+      c = Connection.input(c, bad_prios)
+      assert Connection.closing?(c)
+      assert goaway_code(elem(out(c), 0)) == 11
+    end
   end
 end

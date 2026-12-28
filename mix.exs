@@ -4,7 +4,7 @@ defmodule MuroPlug.MixProject do
   def project do
     [
       app: :muro_plug,
-      version: "0.3.2",
+      version: "0.3.3",
       elixir: "~> 1.20",
       compilers: Mix.compilers() ++ [:muro_inline],
       start_permanent: Mix.env() == :prod,

@@ -655,6 +655,58 @@ defmodule MuroPlug.H2WireTest do
       c = R.headers(c, 1, R.get_fields("/hello", extra), end_stream: true)
       assert goaway_code!(c) in [9, 11]
     end
+
+    test "0-byte CONTINUATION flood over TCP answers GOAWAY ENHANCE_YOUR_CALM and leaves server healthy",
+         %{big: big} do
+      port = serve({H2App, test: self(), big: big}, [])
+      c = R.connect(port)
+
+      burst =
+        [R.frame(:headers, 0, 1, <<>>)] ++
+          for(_ <- 1..40, do: R.frame(:continuation, 0, 1, <<>>))
+
+      _ = R.tx(c, burst)
+      assert goaway_code!(c) == 11
+
+      # The listener stays healthy for other clients.
+      healthy = R.connect(port)
+      {:ok, r, _} = get(healthy, 1, "/hello")
+      assert r.body == "hello"
+    end
+
+    test ":max_header_continuations tunes the per-block CONTINUATION cap", %{big: big} do
+      port = serve({H2App, test: self(), big: big}, http2_options: [max_header_continuations: 3])
+
+      # 3 CONTINUATION frames succeed.
+      c = R.connect(port)
+
+      {block, enc} =
+        HPAX.encode(for({n, v} <- R.get_fields("/hello"), do: {:store, n, v}), c.enc)
+
+      block = IO.iodata_to_binary(block)
+      c = %{c | enc: enc}
+      <<p0::binary-size(2), p1::binary-size(2), p2::binary-size(2), p3::binary>> = block
+
+      :ok =
+        R.tx(c, [
+          R.frame(:headers, 1, 1, p0),
+          R.frame(:continuation, 0, 1, p1),
+          R.frame(:continuation, 0, 1, p2),
+          R.frame(:continuation, 4, 1, p3)
+        ])
+
+      assert {:ok, %{status: 200, body: "hello"}, c} = R.response(c, 1)
+
+      # 4 CONTINUATION frames exceed the cap -> GOAWAY ENHANCE_YOUR_CALM (11).
+      _ =
+        R.tx(
+          c,
+          [R.frame(:headers, 1, 3, <<>>)] ++
+            for(_ <- 1..4, do: R.frame(:continuation, 0, 3, <<>>))
+        )
+
+      assert goaway_code!(c) == 11
+    end
   end
 
   describe "idle and shutdown" do
