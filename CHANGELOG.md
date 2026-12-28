@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.3 - 2026-12-28
+
+* HTTP/2 limits the number of `CONTINUATION` frames in one header block,
+  including trailers and dropped header blocks. Previously only the
+  total byte size was checked against `:max_header_block`, so a client
+  could send empty or tiny `CONTINUATION` frames without `END_HEADERS`
+  and exhaust server memory. The new `:http2_options` key
+  `:max_header_continuations` defaults to `32`. A client that exceeds
+  it receives `GOAWAY ENHANCE_YOUR_CALM`. Reported by Crux (@Crux-xurC).
+* HPACK allows at most 8 dynamic table size updates per header block.
+  Dropped header blocks now enforce `:max_fields` and the same limit
+  on dynamic table size updates.
+* HTTP/2 accepts at most 64 parameters in one `SETTINGS` frame, 64
+  non-ACK `SETTINGS` frames and 64 non-ACK `PING` frames per 10 seconds,
+  and 32 consecutive empty `DATA` or ignored frames. A client that
+  exceeds any of these limits receives `GOAWAY ENHANCE_YOUR_CALM`.
+* Error `RST_STREAM` frames sent by the server now count toward the
+  HTTP/2 reset rate limit, as client resets already did. The 10 second
+  reset window now rolls over correctly when BEAM monotonic time is
+  negative.
+
 ## 0.3.2 - 2026-12-25
 
 * `idle_timeout: :infinity` keeps an idle HTTP/1.1 or HTTP/2 connection
