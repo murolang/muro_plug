@@ -9,7 +9,7 @@ protocol facts of a connection. Any Plug, or a
 
 ## Status
 
-Version 0.3.3: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
+Version 0.3.4: HTTP/1.1 over TCP and over TLS (HTTPS), HTTP/2 (RFC 9113)
 on by default (ALPN `"h2"` over TLS and h2c with prior knowledge over TCP,
 next to HTTP/1.1 on the same port), and WebSockets (RFC 6455, through
 `WebSock`) over HTTP/1.1: `ws://` and `wss://`, including Phoenix channels
@@ -26,7 +26,7 @@ Add the [Hex](https://hex.pm/packages/muro_plug) dependency:
 ```elixir
 def deps do
   [
-    {:muro_plug, "~> 0.3.3"}
+    {:muro_plug, "~> 0.3.4"}
   ]
 end
 ```
@@ -553,7 +553,8 @@ HTTP/2 is on unless `http2: false`:
   Integer values outside those ranges, or a `:finish_on_rst` that is
   not a boolean, raise `ArgumentError` at startup.
   `:max_body` (413) and `:idle_timeout` (GOAWAY NO_ERROR when no stream
-  is open and nothing was sent or received; `:infinity` does not) apply
+  is open and nothing was sent or received, or when a header block does
+  not finish within `:idle_timeout`; `:infinity` disables both) apply
   as in HTTP/1.1.
 
 Each stream's Plug call runs in its own process, so streams are

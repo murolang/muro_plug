@@ -817,6 +817,144 @@ defmodule MuroPlug.H2ConnectionTest do
       assert goaway_code(fs) == 11
     end
 
+    defp priority_update(sid, value \\ "u=3") do
+      payload = <<0::1, sid::31, value::binary>>
+      <<byte_size(payload)::24, 0x10, 0, 0::32, payload::binary>>
+    end
+
+    test "interleaved PRIORITY_UPDATE and WINDOW_UPDATE frames beyond 32 do not trip GOAWAY" do
+      c = ready_conn()
+      c = Connection.input(c, H2Raw.frame(:headers, 4, 1, request_block("/stream")))
+      {_, c} = out(c)
+      {_, c} = Connection.take_events(c)
+
+      # 100 ignored PRIORITY_UPDATE frames (type 0x10) interleaved with
+      # nonzero connection and stream WINDOW_UPDATE frames stay well below
+      # the consecutive cap because each WINDOW_UPDATE resets consec_empty.
+      interleaved =
+        for i <- 1..100, into: <<>> do
+          wu_sid = if rem(i, 2) == 0, do: 0, else: 1
+          priority_update(1) <> H2Raw.frame(:window_update, 0, wu_sid, <<1::32>>)
+        end
+
+      c = Connection.input(c, interleaved)
+      refute Connection.closing?(c)
+      assert c.goaway == nil
+      assert c.consec_empty == 0
+      {fs, c} = out(c)
+      assert goaway_code(fs) == nil
+
+      # Stream 1 is still healthy and accepts DATA afterward.
+      c = Connection.input(c, H2Raw.frame(:data, 1, 1, "done"))
+      assert {[{:body, 1, {:data, "done"}}, {:body, 1, :eof}], _} = Connection.take_events(c)
+    end
+
+    test "33 consecutive ignored frames trip GOAWAY ENHANCE_YOUR_CALM" do
+      c = ready_conn()
+
+      # 32 consecutive PRIORITY_UPDATE frames stay open.
+      c = Connection.input(c, for(_ <- 1..32, into: <<>>, do: priority_update(1)))
+      refute Connection.closing?(c)
+      assert c.consec_empty == 32
+
+      # The 33rd consecutive ignored frame triggers GOAWAY ENHANCE_YOUR_CALM (11).
+      c = Connection.input(c, priority_update(1))
+      assert Connection.closing?(c)
+      {fs, _} = out(c)
+      assert goaway_code(fs) == 11
+    end
+
+    test "real-work frames reset consec_empty while no-op frames do not" do
+      c = ready_conn()
+      c = Connection.input(c, H2Raw.frame(:headers, 4, 1, request_block("/work")))
+      {_, c} = out(c)
+
+      # Non-ACK PING resets consec_empty.
+      c = Connection.input(c, for(_ <- 1..32, into: <<>>, do: priority_update(1)))
+      assert c.consec_empty == 32
+      c = Connection.input(c, H2Raw.frame(:ping, 0, 0, "12345678"))
+      assert c.consec_empty == 0
+      refute Connection.closing?(c)
+
+      # Non-ACK SETTINGS resets consec_empty.
+      c = Connection.input(c, for(_ <- 1..32, into: <<>>, do: priority_update(1)))
+      assert c.consec_empty == 32
+      c = Connection.input(c, H2Raw.frame(:settings, 0, 0, <<>>))
+      assert c.consec_empty == 0
+      refute Connection.closing?(c)
+
+      # RST_STREAM on an open stream resets consec_empty.
+      c = Connection.input(c, for(_ <- 1..32, into: <<>>, do: priority_update(1)))
+      assert c.consec_empty == 32
+      c = Connection.input(c, H2Raw.frame(:rst_stream, 0, 1, <<8::32>>))
+      assert c.consec_empty == 0
+      refute Connection.closing?(c)
+
+      # No-op frames (PING ACK, SETTINGS ACK, PRIORITY, WINDOW_UPDATE on a
+      # closed stream) do not reset consec_empty, so a 33rd ignored frame trips it.
+      for noop <- [
+            H2Raw.frame(:ping, 1, 0, "12345678"),
+            H2Raw.frame(:settings, 1, 0, <<>>),
+            H2Raw.frame(:priority, 0, 3, <<0::32, 10>>),
+            H2Raw.frame(:window_update, 0, 1, <<1::32>>)
+          ] do
+        c2 =
+          c
+          |> Connection.input(for(_ <- 1..32, into: <<>>, do: priority_update(3)))
+          |> Connection.input(noop)
+
+        refute Connection.closing?(c2)
+        assert c2.consec_empty == 32
+
+        c2 = Connection.input(c2, priority_update(3))
+        assert Connection.closing?(c2)
+        assert goaway_code(elem(out(c2), 0)) == 11
+      end
+    end
+
+    test "pending_header/1 tracks partial HEADERS and CONTINUATION blocks without resetting mid-block" do
+      c = ready_conn()
+      assert Connection.pending_header(c) == nil
+
+      # Partial HEADERS frame (9-byte header + 1 byte of payload).
+      block = request_block("/split")
+      <<b1::binary-size(2), b2::binary-size(2), b3::binary>> = block
+      hdr_frame = H2Raw.frame(:headers, 0, 1, b1)
+      c = Connection.input(c, binary_part(hdr_frame, 0, 9))
+      token1 = Connection.pending_header(c)
+      assert is_integer(token1)
+
+      # Finishing the HEADERS frame (without END_HEADERS) keeps the same token.
+      c = Connection.input(c, binary_part(hdr_frame, 9, byte_size(hdr_frame) - 9))
+      assert Connection.pending_header(c) == token1
+
+      # Intermediate CONTINUATION (and partial CONTINUATION bytes) keep the same token.
+      cont1 = H2Raw.frame(:continuation, 0, 1, b2)
+      c = Connection.input(c, binary_part(cont1, 0, 5))
+      assert Connection.pending_header(c) == token1
+      c = Connection.input(c, binary_part(cont1, 5, byte_size(cont1) - 5))
+      assert Connection.pending_header(c) == token1
+
+      # Completing the block with END_HEADERS clears pending_header.
+      c = Connection.input(c, H2Raw.frame(:continuation, 4, 1, b3))
+      assert Connection.pending_header(c) == nil
+
+      # Finishing one block and immediately starting a trailer block in one read
+      # advances the token so the new header block gets its own deadline.
+      c = Connection.input(c, H2Raw.frame(:headers, 0, 3, b1))
+      token2 = Connection.pending_header(c)
+      assert is_integer(token2) and token2 != token1
+
+      c =
+        Connection.input(
+          c,
+          H2Raw.frame(:continuation, 4, 3, b2 <> b3) <> H2Raw.frame(:headers, 1, 3, <<>>)
+        )
+
+      token3 = Connection.pending_header(c)
+      assert is_integer(token3) and token3 != token2
+    end
+
     test "PING flood, SETTINGS flood, oversized SETTINGS, and MadeYouReset trip ENHANCE_YOUR_CALM" do
       # PING flood (> 64 non-ACK PINGs).
       c = ready_conn()
