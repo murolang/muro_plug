@@ -104,6 +104,7 @@ defmodule MuroPlug.H2.Connection do
             closing: false,
             paused: false,
             expect: 0,
+            hdr_seq: 0,
             last_sid: 0,
             peer_max_frame: 16_384,
             peer_init_window: 65_535,
@@ -223,6 +224,30 @@ defmodule MuroPlug.H2.Connection do
   @doc "The number of streams still in the table."
   @spec active(t()) :: non_neg_integer()
   def active(%__MODULE__{streams: streams}), do: map_size(streams)
+
+  @doc """
+  Returns a token identifying an incomplete header block currently in
+  progress on the connection, or `nil` when no header block is pending.
+
+  A header block is pending while waiting for `CONTINUATION` frames
+  (`expect != 0`) or while an incomplete `HEADERS` frame is buffered in
+  `inb`. The token stays constant across trickled bytes and intermediate
+  `CONTINUATION` frames for the same block and changes only after a
+  block finishes with `END_HEADERS`.
+  """
+  @spec pending_header(t()) :: non_neg_integer() | nil
+  def pending_header(%__MODULE__{goaway: g}) when g != nil, do: nil
+  def pending_header(%__MODULE__{expect: expect, hdr_seq: seq}) when expect != 0, do: seq
+
+  def pending_header(%__MODULE__{
+        preface_ok: true,
+        skip: 0,
+        inb: <<_::24, @headers, _::binary>>,
+        hdr_seq: seq
+      }),
+      do: seq
+
+  def pending_header(%__MODULE__{}), do: nil
 
   ## What happens to the connection
 
@@ -605,9 +630,19 @@ defmodule MuroPlug.H2.Connection do
         c = handle_frame(c, cls, code, ty, flags, sid, payload)
 
         c =
-          if c.goaway == nil,
-            do: %{c | expect: Frame.nextExpect(ty, flags, sid, c.expect)},
-            else: c
+          if c.goaway == nil do
+            next_expect = Frame.nextExpect(ty, flags, sid, c.expect)
+
+            hdr_seq =
+              if (ty == @headers or ty == @continuation) and
+                   Frame.has(flags, Frame.flagEndHeaders()),
+                 do: c.hdr_seq + 1,
+                 else: c.hdr_seq
+
+            %{c | expect: next_expect, hdr_seq: hdr_seq}
+          else
+            c
+          end
 
         if c.inb == <<>>, do: {:wait, c}, else: {:cont, c}
       end
@@ -699,7 +734,10 @@ defmodule MuroPlug.H2.Connection do
       c
     else
       c = count_rate(c, :pings, @ping_limit)
-      if c.goaway != nil, do: c, else: put_frame(c, @ping, Frame.flagAck(), 0, payload)
+
+      if c.goaway != nil,
+        do: c,
+        else: c |> reset_empty() |> put_frame(@ping, Frame.flagAck(), 0, payload)
     end
   end
 
@@ -707,7 +745,7 @@ defmodule MuroPlug.H2.Connection do
 
   defp dispatch(c, @window_update, _flags, 0, payload) do
     case wu_apply(0, c.send_conn, Frame.wordAt(payload, 0)) do
-      {:ok, w} -> %{c | send_conn: w}
+      {:ok, w} -> reset_empty(%{c | send_conn: w})
       {_, code} -> goaway(c, code)
     end
   end
@@ -730,7 +768,7 @@ defmodule MuroPlug.H2.Connection do
 
       {:ok, _, c, s} ->
         case wu_apply(sid, s.send_win, incr) do
-          {:ok, w} -> put_stream(c, %{s | send_win: w})
+          {:ok, w} -> c |> reset_empty() |> put_stream(%{s | send_win: w})
           {:conn, code} -> goaway(c, code)
           {:stream, code} -> stream_rst(c, s, code)
         end
@@ -784,6 +822,7 @@ defmodule MuroPlug.H2.Connection do
         s = fetch(c, s.id)
 
         c
+        |> reset_empty()
         |> fail_job(s, {:error, :closed})
         |> put_stream_update(s.id, &%{&1 | rst_sent: true, rst_recv: true, job: nil})
         |> event({:cancel, s.id})
@@ -821,7 +860,9 @@ defmodule MuroPlug.H2.Connection do
             else
               case apply_settings(c, payload) do
                 {:ok, c} ->
-                  put_frame(%{c | saw_settings: true}, @settings, Frame.flagAck(), 0, <<>>)
+                  %{c | saw_settings: true}
+                  |> reset_empty()
+                  |> put_frame(@settings, Frame.flagAck(), 0, <<>>)
 
                 {:error, c} ->
                   c

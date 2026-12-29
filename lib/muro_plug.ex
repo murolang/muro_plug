@@ -172,8 +172,9 @@ defmodule MuroPlug do
       an exit message (`{:shutdown, :stream_reset}`) and writes after
       it are still discarded. `:max_body` and `:idle_timeout` apply
       to HTTP/2 too: a request body past `:max_body` gets 413, and a
-      connection with no stream and no traffic for `:idle_timeout` is
-      sent GOAWAY and closed. `:finish_on_rst` must be a boolean.
+      connection with no stream and no traffic for `:idle_timeout`, or
+      with an unfinished header block past `:idle_timeout`, is sent
+      GOAWAY and closed. `:finish_on_rst` must be a boolean.
       Any other value raises `ArgumentError`.
     * `:thousand_island_options` — passed to `ThousandIsland`. Its
       `:transport_options` go to the transport (`:gen_tcp` or `:ssl`).

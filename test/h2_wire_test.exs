@@ -707,6 +707,35 @@ defmodule MuroPlug.H2WireTest do
 
       assert goaway_code!(c) == 11
     end
+
+    test "interleaved PRIORITY_UPDATE and WINDOW_UPDATE frames keep a streaming connection alive",
+         %{big: big} do
+      port = serve({H2App, test: self(), big: big}, [])
+      c = R.connect(port)
+      c = R.headers(c, 1, R.get_fields("/hold/keep"), end_stream: true)
+      assert_receive {:hold, "keep", plug}
+
+      # 50 ignored PRIORITY_UPDATE frames (type 0x10) interleaved with
+      # WINDOW_UPDATE frames must not trip the 32-frame consecutive cap.
+      for i <- 1..50 do
+        payload = <<0::1, 1::31, "u=3">>
+        :ok = R.tx(c, <<byte_size(payload)::24, 0x10, 0, 0::32, payload::binary>>)
+        :ok = R.window_update(c, if(rem(i, 2) == 0, do: 0, else: 1), 16)
+      end
+
+      send(plug, :go)
+      assert {:ok, %{status: 200, body: "keep"}, c} = R.response(c, 1)
+
+      # 33 consecutive PRIORITY_UPDATE frames still trip GOAWAY ENHANCE_YOUR_CALM (11).
+      burst =
+        for _ <- 1..33 do
+          payload = <<0::1, 3::31, "u=3">>
+          <<byte_size(payload)::24, 0x10, 0, 0::32, payload::binary>>
+        end
+
+      _ = R.tx(c, burst)
+      assert goaway_code!(c) == 11
+    end
   end
 
   describe "idle and shutdown" do
@@ -715,6 +744,150 @@ defmodule MuroPlug.H2WireTest do
       c = R.connect(port)
       {:closed, frames, _} = R.drain(c, [], 3_000)
       assert R.goaway_code(frames) == 0
+    end
+
+    test "a header block without END_HEADERS closes after idle_timeout", %{big: big} do
+      port = serve({H2App, test: self(), big: big}, idle_timeout: 250)
+      c = R.connect(port)
+      c = R.headers(c, 1, R.get_fields("/hello"), end_stream: true, end_headers: false)
+      assert {:closed, frames, _} = R.drain(c, [], 3_000)
+      assert R.goaway_code(frames) == 0
+    end
+
+    test "trickling CONTINUATION frames cannot keep an unfinished header block open past idle_timeout",
+         %{big: big} do
+      port = serve({H2App, test: self(), big: big}, idle_timeout: 250)
+      c = R.connect(port)
+      :ok = R.send_frame(c, :headers, 0, 1, <<>>)
+
+      assert {code, rounds} =
+               trickle_until_closed(c, 15, 70, fn c ->
+                 R.send_frame(c, :continuation, 0, 1, <<>>)
+               end)
+
+      assert code == 0
+      # Must close around idle_timeout (250 ms), well before 15 * 70 ms (1050 ms).
+      assert rounds < 12
+    end
+
+    test "trickling a partial HEADERS frame cannot keep a connection open past idle_timeout",
+         %{big: big} do
+      port = serve({H2App, test: self(), big: big}, idle_timeout: 250)
+      c = R.connect(port)
+      # 9-byte HEADERS header declaring 500 bytes of payload (END_HEADERS set).
+      :ok = R.tx(c, <<500::24, 1, 4, 0::1, 1::31>>)
+
+      assert {code, rounds} =
+               trickle_until_closed(c, 15, 70, fn c ->
+                 R.tx(c, <<0x82>>)
+               end)
+
+      assert code == 0
+      assert rounds < 12
+    end
+
+    test "an unfinished header block times out even while another stream is open", %{big: big} do
+      port = serve({H2App, test: self(), big: big}, idle_timeout: 250)
+      c = R.connect(port)
+      c = R.headers(c, 1, R.get_fields("/hold/open"), end_stream: true)
+      assert_receive {:hold, "open", plug}
+      mon = Process.monitor(plug)
+
+      # Stream 3 starts a header block without END_HEADERS and stalls.
+      c = R.headers(c, 3, R.get_fields("/hello"), end_stream: true, end_headers: false)
+      assert {:closed, frames, _} = R.drain(c, [], 3_000)
+      assert R.goaway_code(frames) == 0
+      assert_receive {:DOWN, ^mon, :process, ^plug, {:shutdown, :closed}}, 2_000
+    end
+
+    test "unfinished trailers without END_HEADERS close after idle_timeout", %{big: big} do
+      port = serve({H2App, test: self(), big: big}, idle_timeout: 250)
+      c = R.connect(port)
+      c = R.headers(c, 1, R.get_fields("/echo", [], method: "POST"))
+      :ok = R.data(c, 1, "part")
+      # Trailer HEADERS without END_HEADERS stalls the stream and connection.
+      c = R.headers(c, 1, [{"x-trailer", "1"}], end_stream: true, end_headers: false)
+      assert {:closed, frames, _} = R.drain(c, [], 3_000)
+      assert R.goaway_code(frames) == 0
+    end
+
+    test "a header block that completes before idle_timeout does not close an open stream",
+         %{big: big} do
+      port = serve({H2App, test: self(), big: big}, idle_timeout: 300)
+      c = R.connect(port)
+
+      {block, enc} =
+        HPAX.encode(for({n, v} <- R.get_fields("/hold/finish"), do: {:store, n, v}), c.enc)
+
+      block = IO.iodata_to_binary(block)
+      c = %{c | enc: enc}
+      <<first::binary-size(4), rest::binary>> = block
+
+      :ok = R.send_frame(c, :headers, 1, 1, first)
+      Process.sleep(80)
+      :ok = R.send_frame(c, :continuation, 4, 1, rest)
+
+      assert_receive {:hold, "finish", plug}, 2_000
+      # Once headers finished, the open stream is not subject to idle_timeout.
+      Process.sleep(500)
+      send(plug, :go)
+      assert {:ok, %{status: 200, body: "finish"}, _} = R.response(c, 1)
+    end
+
+    test "idle_timeout: :infinity leaves an unfinished header block open until END_HEADERS",
+         %{big: big} do
+      port = serve({H2App, test: self(), big: big}, idle_timeout: :infinity)
+      c = R.connect(port)
+
+      {block, enc} =
+        HPAX.encode(for({n, v} <- R.get_fields("/hello"), do: {:store, n, v}), c.enc)
+
+      block = IO.iodata_to_binary(block)
+      c = %{c | enc: enc}
+      <<first::binary-size(4), rest::binary>> = block
+
+      :ok = R.send_frame(c, :headers, 1, 1, first)
+      Process.sleep(250)
+      :ok = R.send_frame(c, :continuation, 4, 1, rest)
+      assert {:ok, %{status: 200, body: "hello"}, _} = R.response(c, 1)
+    end
+
+    defp trickle_until_closed(c, max_rounds, step_ms, send_fn) do
+      trickle_until_closed(c, 1, max_rounds, step_ms, send_fn, nil)
+    end
+
+    defp trickle_until_closed(_c, round, max_rounds, _step_ms, _send_fn, code)
+         when round > max_rounds do
+      {code, round}
+    end
+
+    defp trickle_until_closed(c, round, max_rounds, step_ms, send_fn, code) do
+      _ = send_fn.(c)
+
+      case drain_window(c, step_ms, code) do
+        {:closed, final_code} ->
+          {final_code, round}
+
+        {:open, c, next_code} ->
+          trickle_until_closed(c, round + 1, max_rounds, step_ms, send_fn, next_code)
+      end
+    end
+
+    defp drain_window(c, wait_ms, code) do
+      case R.next(c, wait_ms) do
+        {:timeout, c} ->
+          {:open, c, code}
+
+        {:closed, _c} ->
+          {:closed, code}
+
+        {{:goaway, _, 0, <<_::32, gcode::32, _::binary>>}, c} ->
+          {:closed, _frames, _} = R.drain(c, [], 2_000)
+          {:closed, gcode}
+
+        {{_, _, _, _}, c} ->
+          drain_window(c, wait_ms, code)
+      end
     end
 
     test "a connection with a stream open is not idle", %{big: big} do

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.4 - 2026-12-28
+
+* HTTP/2 resets the consecutive empty or ignored frame counter
+  (`consec_empty`, limit 32) on frames that do real work, including
+  nonzero `WINDOW_UPDATE` frames (on stream 0 or an open stream),
+  non-ACK `PING` and `SETTINGS` frames, and `RST_STREAM` frames on open
+  streams, in addition to non-empty or `END_STREAM` `DATA` frames and
+  accepted header blocks. Long-lived streaming connections that receive
+  more than 32 ignored extension frames (such as `PRIORITY_UPDATE`)
+  interleaved with normal traffic are no longer closed with
+  `GOAWAY ENHANCE_YOUR_CALM`, while 33 truly consecutive empty or
+  ignored frames still trip the limit.
+* HTTP/2 enforces a header-completion deadline bound by `:idle_timeout`
+  whenever a header block is incomplete (a `HEADERS` frame without
+  `END_HEADERS` awaiting `CONTINUATION`, including trailers and dropped
+  blocks, or a partial `HEADERS` frame buffered on the socket).
+  Previously an unfinished header block kept the stream table non-empty
+  and prevented the idle timer from closing the connection, and trickled
+  bytes reset the idle timestamp. Connections whose header block does
+  not finish within `:idle_timeout` now receive `GOAWAY NO_ERROR` and
+  close; `idle_timeout: :infinity` still disables the timer. Also avoids
+  re-arming the idle timer with a 0 ms delay while a long-lived stream
+  remains open past `:idle_timeout`.
+
 ## 0.3.3 - 2026-12-28
 
 * HTTP/2 limits the number of `CONTINUATION` frames in one header block,

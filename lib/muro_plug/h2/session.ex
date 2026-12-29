@@ -44,6 +44,9 @@ defmodule MuroPlug.H2.Session do
     :timer,
     :seen,
     :base_meta,
+    # `{token, deadline_ms}` while a header block is incomplete on the
+    # connection (`Connection.pending_header/1`), or `nil`.
+    hdr_deadline: nil,
     compress: nil,
     # Milliseconds an idle connection (no open stream) waits with no
     # message before hibernating; `:infinity` disables it.
@@ -124,7 +127,8 @@ defmodule MuroPlug.H2.Session do
     # receive is kept.
     hib = s.hibernate_after
 
-    if @can_hibernate and hib != :infinity and quiet?(s) do
+    if @can_hibernate and hib != :infinity and quiet?(s) and
+         Connection.pending_header(s.conn) == nil do
       receive do
         msg ->
           loop_message(msg, socket, s, parent, raw, tags)
@@ -285,6 +289,7 @@ defmodule MuroPlug.H2.Session do
 
     {finish_on_rst, http2} = Map.pop(Map.new(opts.http2), :finish_on_rst, false)
     cfg = Map.merge(%{idle: opts.idle_timeout}, http2)
+    now_ms = now()
 
     session = %__MODULE__{
       conn: Connection.new(Map.drop(cfg, [:idle])),
@@ -295,14 +300,14 @@ defmodule MuroPlug.H2.Session do
       peer: opts.peer,
       sock: opts.sock,
       idle: cfg.idle,
-      seen: now(),
+      seen: now_ms,
       base_meta: base_meta,
       compress: Map.get(opts, :compress),
       hibernate_after: Map.get(opts, :hibernate_after, :infinity),
       finish_on_rst: finish_on_rst
     }
 
-    session = arm(session)
+    session = arm(session, now_ms)
 
     case flush(socket, session) do
       {:continue, session} when data != <<>> -> handle_data(data, socket, session)
@@ -409,14 +414,17 @@ defmodule MuroPlug.H2.Session do
   end
 
   def handle_info({:muro_h2_idle, ref}, socket, %__MODULE__{timer: {_, ref}} = s) do
-    quiet = now() - s.seen
+    now_ms = now()
 
     cond do
-      not quiet?(s) or quiet < s.idle ->
-        {:noreply, arm(%{s | timer: nil})}
+      header_expired?(s, now_ms) ->
+        socket |> flush(%{s | timer: nil, conn: Connection.shutdown(s.conn)}) |> as_info()
+
+      quiet?(s) and now_ms - s.seen >= s.idle ->
+        socket |> flush(%{s | timer: nil, conn: Connection.shutdown(s.conn)}) |> as_info()
 
       true ->
-        socket |> flush(%{s | conn: Connection.shutdown(s.conn)}) |> as_info()
+        {:noreply, arm(%{s | timer: nil}, now_ms)}
     end
   end
 
@@ -592,9 +600,10 @@ defmodule MuroPlug.H2.Session do
     end
   end
 
-  # A connection error (GOAWAY with a code) ends the connection at once;
-  # a graceful end waits until the session is quiet.
-  defp drained?(%__MODULE__{conn: conn} = s), do: conn.goaway not in [nil, 0] or quiet?(s)
+  # Any server-initiated GOAWAY (a connection error or an idle/header
+  # timeout) ends the connection at once; a graceful drain or peer
+  # GOAWAY waits until the session is quiet.
+  defp drained?(%__MODULE__{conn: conn} = s), do: conn.goaway != nil or quiet?(s)
 
   # Outside server shutdown, a connection is quiet once no streams are
   # open (a Plug lingering after sending its response cannot hold an idle
@@ -614,7 +623,7 @@ defmodule MuroPlug.H2.Session do
   # means the turn is done.
   defp more(socket, s) do
     if s.conn.events == [] and s.conn.out == [],
-      do: {:continue, settle_waits(s)},
+      do: {:continue, s |> sync_header_deadline() |> settle_waits()},
       else: flush(socket, s)
   end
 
@@ -973,13 +982,51 @@ defmodule MuroPlug.H2.Session do
     %{s | spans: %{}, closing: %{}}
   end
 
-  ## The idle timer
+  ## The idle timer and header-completion deadline
 
-  defp arm(%__MODULE__{idle: :infinity} = s), do: s
+  defp sync_header_deadline(%__MODULE__{idle: :infinity} = s), do: s
 
-  defp arm(%__MODULE__{} = s) do
+  defp sync_header_deadline(%__MODULE__{conn: %{expect: 0, inb: <<>>}, hdr_deadline: nil} = s),
+    do: s
+
+  defp sync_header_deadline(%__MODULE__{conn: conn, hdr_deadline: cur, idle: idle} = s) do
+    case Connection.pending_header(conn) do
+      nil ->
+        if cur == nil, do: s, else: %{s | hdr_deadline: nil}
+
+      token ->
+        case cur do
+          {^token, _deadline} -> s
+          _ -> %{s | hdr_deadline: {token, s.seen + idle}}
+        end
+    end
+  end
+
+  defp header_expired?(%__MODULE__{hdr_deadline: {_token, deadline}}, now_ms),
+    do: now_ms >= deadline
+
+  defp header_expired?(_s, _now_ms), do: false
+
+  defp arm(%__MODULE__{idle: :infinity} = s, _at), do: s
+
+  defp arm(%__MODULE__{} = s, at) do
     ref = make_ref()
-    left = max(s.idle - (now() - s.seen), 0)
+
+    left =
+      case s.hdr_deadline do
+        {_token, deadline} ->
+          hdr_left = max(deadline - at, 0)
+
+          if quiet?(s),
+            do: min(hdr_left, max(s.idle - (at - s.seen), 0)),
+            else: hdr_left
+
+        nil ->
+          if quiet?(s),
+            do: max(s.idle - (at - s.seen), 0),
+            else: max(s.idle, 1)
+      end
+
     %{s | timer: {Process.send_after(self(), {:muro_h2_idle, ref}, left), ref}}
   end
 
